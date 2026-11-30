@@ -1,0 +1,87 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Interop;
+
+namespace MikanMagnetApp;
+
+public partial class App : Application
+{
+    private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+    [DllImport("dwmapi.dll", PreserveSig = true)]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        DispatcherUnhandledException += (_, args) =>
+        {
+            try
+            {
+                var logPath = Path.Combine(MikanMagnetApp.Services.ConfigService.ResolveDataDirectory(), "crash.log");
+                File.AppendAllText(logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] UI Exception: {args.Exception}\r\n\r\n");
+            }
+            catch
+            {
+                // Ignore logging errors
+            }
+
+            try
+            {
+                MessageBox.Show(
+                    $"发生未预期错误，已拦截防止闪退：\n{args.Exception.Message}",
+                    "蜜柑磁链助手",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+            catch
+            {
+                // Ignore UI dialog errors
+            }
+
+            args.Handled = true;
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            args.SetObserved();
+        };
+    }
+
+    public static void ApplyTheme(string themeName)
+    {
+        var isLight = string.Equals(themeName, "Light", StringComparison.OrdinalIgnoreCase);
+        var dicts = Current.Resources.MergedDictionaries;
+        if (dicts.Count > 0)
+        {
+            dicts[0] = new ResourceDictionary
+            {
+                Source = new Uri(isLight ? "Resources/LightTheme.xaml" : "Resources/DarkTheme.xaml", UriKind.Relative)
+            };
+        }
+
+        foreach (Window win in Current.Windows)
+        {
+            ApplyWindowTitleBarTheme(win, !isLight);
+        }
+    }
+
+    public static void ApplyWindowTitleBarTheme(Window window, bool isDark)
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            var useDark = isDark ? 1 : 0;
+            _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+        }
+        catch
+        {
+            // Ignore on older Windows versions
+        }
+    }
+}

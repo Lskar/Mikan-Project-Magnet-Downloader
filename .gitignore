@@ -1,0 +1,24 @@
+# Local backups
+backups/
+
+# Build outputs and packaged installers
+[Bb]in/
+[Oo]bj/
+installer/publish/
+release/
+*.exe
+*.dll
+*.pdb
+
+# Local runtime user config & logs (contains local paths/favorites)
+config.json
+*.log
+
+# IDE / Editor files
+.vs/
+*.user
+*.suo
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

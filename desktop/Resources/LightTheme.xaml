@@ -1,0 +1,41 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <SolidColorBrush x:Key="BgBrush" Color="#F5F7FB"/>
+  <SolidColorBrush x:Key="BgElevatedBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="BgSoftBrush" Color="#EEF1F6"/>
+  <SolidColorBrush x:Key="RowEvenBrush" Color="#D8F2F2"/>
+  <SolidColorBrush x:Key="RowOddBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="RowEvenBorderBrush" Color="#B8E2E2"/>
+  <SolidColorBrush x:Key="RowOddBorderBrush" Color="#DCE2EE"/>
+  <SolidColorBrush x:Key="RowSelectedEvenBrush" Color="#FCDCB3"/>
+  <SolidColorBrush x:Key="RowSelectedOddBrush" Color="#FFF8F0"/>
+  <SolidColorBrush x:Key="RowSelectedEvenBorderBrush" Color="#F59E0B"/>
+  <SolidColorBrush x:Key="RowSelectedOddBorderBrush" Color="#FDBA74"/>
+  <SolidColorBrush x:Key="RowBadgeEvenBgBrush" Color="#F4FBFB"/>
+  <SolidColorBrush x:Key="RowBadgeOddBgBrush" Color="#EBF4F4"/>
+  <SolidColorBrush x:Key="BgHoverBrush" Color="#E3E8F2"/>
+  <SolidColorBrush x:Key="BorderBrushTheme" Color="#DCE2EE"/>
+  <SolidColorBrush x:Key="InputBgBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="InputFocusBgBrush" Color="#FFFDFA"/>
+  <SolidColorBrush x:Key="InputBorderBrush" Color="#8C9BB5"/>
+  <SolidColorBrush x:Key="InputHoverBorderBrush" Color="#5A6B87"/>
+  <SolidColorBrush x:Key="InputTopShadeBrush" Color="#1A0F172A"/>
+  <SolidColorBrush x:Key="TextBrush" Color="#18202C"/>
+  <SolidColorBrush x:Key="TextMutedBrush" Color="#5C667A"/>
+
+  <SolidColorBrush x:Key="AccentBrush" Color="#FB923C"/>
+  <SolidColorBrush x:Key="AccentHoverBrush" Color="#F97316"/>
+  <SolidColorBrush x:Key="AccentSoftBrush" Color="#FFF7ED"/>
+  <SolidColorBrush x:Key="AccentBorderBrush" Color="#FDBA74"/>
+  <SolidColorBrush x:Key="AccentTextBrush" Color="#C26018"/>
+  <SolidColorBrush x:Key="AccentTextOnFillBrush" Color="#FFFFFF"/>
+
+  <SolidColorBrush x:Key="BlueBrush" Color="#0284C7"/>
+  <SolidColorBrush x:Key="BlueSoftBrush" Color="#1E0284C7"/>
+  <SolidColorBrush x:Key="GreenBrush" Color="#059669"/>
+  <SolidColorBrush x:Key="GreenSoftBrush" Color="#1E059669"/>
+  <SolidColorBrush x:Key="PurpleBrush" Color="#7C3AED"/>
+  <SolidColorBrush x:Key="PurpleSoftBrush" Color="#1E7C3AED"/>
+  <SolidColorBrush x:Key="RoseBrush" Color="#E11D48"/>
+  <SolidColorBrush x:Key="RoseSoftBrush" Color="#1EE11D48"/>
+</ResourceDictionary>
