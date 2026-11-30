@@ -5,10 +5,14 @@ backups/
 [Bb]in/
 [Oo]bj/
 installer/publish/
+installer/portable/
 release/
 *.exe
 *.dll
 *.pdb
+
+# Local desktop shortcut icon cache-buster copy
+desktop/Assets/app-rounded.ico
 
 # Local runtime user config & logs (contains local paths/favorites)
 config.json

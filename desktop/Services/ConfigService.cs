@@ -187,6 +187,7 @@ public sealed class ConfigService
                 PageUrl = (item.PageUrl ?? "").Trim(),
                 UpdateText = (item.UpdateText ?? "").Trim(),
                 SeasonLabel = (item.SeasonLabel ?? "").Trim(),
+                WatchStatus = BangumiCard.NormalizeWatchStatus(item.WatchStatus),
                 AddedAtUtc = item.AddedAtUtc == default ? DateTime.UtcNow : item.AddedAtUtc
             });
         }

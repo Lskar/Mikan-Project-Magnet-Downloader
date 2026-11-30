@@ -207,9 +207,9 @@ void AssertTrue(bool cond, string label)
             PikPakCloudWaitSeconds = 8,
             FavoriteBangumis = new List<FavoriteBangumi>
             {
-                new() { Id = "3141", Title = "葬送的芙莉莲", CoverUrl = "https://mikanani.me/images/frieren.jpg", UpdateText = "2026/11/28 更新" },
+                new() { Id = "3141", Title = "葬送的芙莉莲", CoverUrl = "https://mikanani.me/images/frieren.jpg", UpdateText = "2026/11/28 更新", WatchStatus = "watched" },
                 new() { Id = "3141", Title = "Duplicate should drop" },
-                new() { Id = "4001", Title = "番剧A" }
+                new() { Id = "4001", Title = "番剧A", WatchStatus = "" }
             }
         });
         AssertEq(saved.BaseUrl, "https://mikanime.tv", "Normalized BaseUrl");
@@ -232,6 +232,8 @@ void AssertTrue(bool cond, string label)
         AssertEq(reloaded.FavoriteBangumis.Count, 2, "FavoriteBangumis deduplicated count");
         AssertEq(reloaded.FavoriteBangumis[0].Id, "3141", "First favorite Id");
         AssertEq(reloaded.FavoriteBangumis[0].Title, "葬送的芙莉莲", "First favorite Title");
+        AssertEq(reloaded.FavoriteBangumis[0].WatchStatus, "watched", "First favorite WatchStatus roundtrip");
+        AssertEq(reloaded.FavoriteBangumis[1].WatchStatus, "watching", "Legacy empty WatchStatus defaults to watching");
 
         // Regression test: mutating cloned config (like SettingsWindow) must preserve FavoriteBangumis across save/reload
         var clonedAfterSettings = reloaded.Clone();

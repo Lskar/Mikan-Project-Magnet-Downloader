@@ -13,6 +13,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -48,20 +49,27 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, HashSet<string>> _selectedFilters = new();
     private readonly Dictionary<string, List<BangumiCard>> _seasonCache = new(StringComparer.Ordinal);
     private List<BangumiCard> _currentSeasonAllCards = new();
+    private List<TorrentItem> _rawSearchItems = new();
     private List<TorrentItem> _rawItems = new();
     private List<TorrentItem> _filteredItems = new();
     private readonly HashSet<string> _selectedIds = new(StringComparer.OrdinalIgnoreCase);
 
     private string _mode = "idle"; // "idle" | "search" | "bangumi"
-    private string _activeNavTab = "search"; // "search" | "recommend" | "favorites"
-    private string _bangumiOriginTab = "search";
+    private string _activeRootTab = "recommend"; // "recommend" | "favorites" | "settings"
+    private string _currentView = "recommend"; // "recommend" | "favorites" | "settings" | "search" | "detail"
+    private string _searchReturnView = "recommend";
+    private string _detailReturnView = "recommend";
     private string _currentQuery = "";
     private string _activeBangumiId = "";
     private string _activeBangumiTitle = "";
     private BangumiCard? _activeBangumiCard;
     private int _selectedYear;
     private string _selectedSeason = "秋";
+    private string _selectedFavCategory = "all";
+    private bool _favSortByTitle;
     private bool _isInitializingSeasonUi;
+    private bool _isUpdatingWatchStatusUi;
+    private bool _isSwitchingNavTab;
     private bool _hasLoadedRecommendOnce;
     private bool _suppressFilterEvents;
     private bool _showAllSubgroups;
@@ -78,10 +86,13 @@ public partial class MainWindow : Window
         _config = _configService.Load();
         RestoreWindowLayout();
         _mikanService = new MikanService(_config);
-        BangumiCardsList.ItemsSource = _bangumiCards;
+
+        SearchBangumiGrid.ItemsSource = _bangumiCards;
         RecommendCardsList.ItemsSource = _recommendCards;
         FavoritesCardsList.ItemsSource = _favoriteCards;
+        FavoritesListItems.ItemsSource = _favoriteCards;
         DownloadQueueList.ItemsSource = _downloadQueue;
+
         InitializeSeasonPicker();
         RefreshFavoritesCollection();
         UpdateQueueSummary();
@@ -94,7 +105,7 @@ public partial class MainWindow : Window
         _toastTimer.Tick += (_, _) =>
         {
             _toastTimer.Stop();
-            ToastBorder.Visibility = Visibility.Collapsed;
+            HideToastAnimated();
         };
 
         SourceInitialized += (_, _) => ApplyCurrentTheme();
@@ -104,11 +115,14 @@ public partial class MainWindow : Window
             {
                 WindowState = WindowState.Maximized;
             }
+            UpdateWindowChromeState();
             if (MainPageScroller.ViewportHeight > 100)
             {
                 RightStickyHost.MaxHeight = Math.Max(320.0, MainPageScroller.ViewportHeight - 16.0);
             }
             UpdateRightStickyPosition();
+            SwitchView("recommend", animate: false);
+            _ = LoadRecommendSeasonAsync(_selectedYear, _selectedSeason, forceRefresh: false);
         };
         Closing += (_, _) => SaveWindowLayout();
         Closed += (_, _) =>
@@ -125,8 +139,9 @@ public partial class MainWindow : Window
             Application.Current?.Shutdown();
         };
 
-        RenderHistoryBar();
+        RenderHistoryList();
         RenderFilterRows();
+        RefreshSettingsDashboard();
     }
 
     private void RestoreWindowLayout()
@@ -212,15 +227,162 @@ public partial class MainWindow : Window
         App.ApplyTheme(_config.Theme);
         var isDark = !string.Equals(_config.Theme, "Light", StringComparison.OrdinalIgnoreCase);
         App.ApplyWindowTitleBarTheme(this, isDark);
-        ThemeIconPath.Data = (Geometry)FindResource(isDark ? "IconSun" : "IconMoon");
+        if (SettingsThemeIconPath != null && SettingsThemeLabel != null)
+        {
+            SettingsThemeIconPath.Data = (Geometry)FindResource(isDark ? "IconMoon" : "IconSun");
+            SettingsThemeLabel.Text = isDark ? "深色模式" : "浅色模式";
+        }
     }
 
     private void ShowToast(string message)
     {
         ToastText.Text = message;
         ToastBorder.Visibility = Visibility.Visible;
+        ToastBorder.BeginAnimation(OpacityProperty, null);
+        ToastTransform.BeginAnimation(TranslateTransform.YProperty, null);
+
+        ToastBorder.Opacity = 0;
+        ToastTransform.Y = 14;
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        ToastBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180)) { EasingFunction = ease });
+        ToastTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = ease });
+
         _toastTimer.Stop();
         _toastTimer.Start();
+    }
+
+    private void HideToastAnimated()
+    {
+        var fadeOut = new DoubleAnimation(ToastBorder.Opacity, 0, TimeSpan.FromMilliseconds(180));
+        fadeOut.Completed += (_, _) =>
+        {
+            if (!_toastTimer.IsEnabled)
+            {
+                ToastBorder.Visibility = Visibility.Collapsed;
+            }
+        };
+        ToastBorder.BeginAnimation(OpacityProperty, fadeOut);
+    }
+
+    private static void AnimatePageEntrance(FrameworkElement page, TranslateTransform transform, bool horizontalSlide)
+    {
+        page.BeginAnimation(OpacityProperty, null);
+        transform.BeginAnimation(TranslateTransform.XProperty, null);
+        transform.BeginAnimation(TranslateTransform.YProperty, null);
+
+        var ease = new QuarticEase { EasingMode = EasingMode.EaseOut };
+        page.Opacity = 0;
+        page.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(240)) { EasingFunction = ease });
+
+        if (horizontalSlide)
+        {
+            transform.Y = 0;
+            transform.X = 28;
+            transform.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(28, 0, TimeSpan.FromMilliseconds(260)) { EasingFunction = ease });
+        }
+        else
+        {
+            transform.X = 0;
+            transform.Y = 18;
+            transform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(18, 0, TimeSpan.FromMilliseconds(250)) { EasingFunction = ease });
+        }
+    }
+
+    private void SwitchView(string view, bool animate = true)
+    {
+        _currentView = view;
+        var isSubpage = view is "search" or "detail";
+
+        NavRailBorder.Visibility = isSubpage ? Visibility.Collapsed : Visibility.Visible;
+        MainContentShell.CornerRadius = isSubpage ? new CornerRadius(0) : new CornerRadius(22, 0, 0, 0);
+
+        if (!isSubpage)
+        {
+            _activeRootTab = view;
+            _isSwitchingNavTab = true;
+            try
+            {
+                NavRecommendTab.IsChecked = view == "recommend";
+                NavFavoritesTab.IsChecked = view == "favorites";
+                NavSettingsTab.IsChecked = view == "settings";
+
+                NavRecommendTab.Tag = FindResource(view == "recommend" ? "IconHomeFilled" : "IconHome");
+                NavFavoritesTab.Tag = FindResource(view == "favorites" ? "IconHeartFilled" : "IconHeartOutline");
+                NavSettingsTab.Tag = FindResource(view == "settings" ? "IconSetting" : "IconSettingOutline");
+            }
+            finally
+            {
+                _isSwitchingNavTab = false;
+            }
+        }
+
+        RecommendPageRoot.Visibility = view == "recommend" ? Visibility.Visible : Visibility.Collapsed;
+        SearchPageRoot.Visibility = view == "search" ? Visibility.Visible : Visibility.Collapsed;
+        DetailPageRoot.Visibility = view == "detail" ? Visibility.Visible : Visibility.Collapsed;
+        FavoritesPageRoot.Visibility = view == "favorites" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPageRoot.Visibility = view == "settings" ? Visibility.Visible : Visibility.Collapsed;
+
+        if (animate)
+        {
+            switch (view)
+            {
+                case "recommend":
+                    AnimatePageEntrance(RecommendPageRoot, RecommendPageTransform, horizontalSlide: false);
+                    break;
+                case "search":
+                    AnimatePageEntrance(SearchPageRoot, SearchPageTransform, horizontalSlide: true);
+                    break;
+                case "detail":
+                    AnimatePageEntrance(DetailPageRoot, DetailPageTransform, horizontalSlide: true);
+                    break;
+                case "favorites":
+                    AnimatePageEntrance(FavoritesPageRoot, FavoritesPageTransform, horizontalSlide: false);
+                    break;
+                case "settings":
+                    AnimatePageEntrance(SettingsPageRoot, SettingsPageTransform, horizontalSlide: false);
+                    break;
+            }
+        }
+        else
+        {
+            RecommendPageRoot.Opacity = view == "recommend" ? 1 : 0;
+            SearchPageRoot.Opacity = view == "search" ? 1 : 0;
+            DetailPageRoot.Opacity = view == "detail" ? 1 : 0;
+            FavoritesPageRoot.Opacity = view == "favorites" ? 1 : 0;
+            SettingsPageRoot.Opacity = view == "settings" ? 1 : 0;
+        }
+
+        if (view == "recommend")
+        {
+            if (!_hasLoadedRecommendOnce)
+            {
+                _ = LoadRecommendSeasonAsync(_selectedYear, _selectedSeason, forceRefresh: false);
+            }
+            UpdateScrollTopFab(RecommendPageScroller, RecommendScrollTopBtn);
+        }
+        else if (view == "favorites")
+        {
+            RefreshFavoritesCollection();
+        }
+        else if (view == "settings")
+        {
+            RefreshSettingsDashboard();
+        }
+        else if (view == "search")
+        {
+            RenderHistoryList();
+            UpdateScrollTopFab(SearchPageScroller, SearchScrollTopBtn);
+            Dispatcher.BeginInvoke(() =>
+            {
+                SearchInputBox.Focus();
+                SearchInputBox.SelectAll();
+            }, DispatcherPriority.Input);
+        }
+        else if (view == "detail")
+        {
+            UpdateRightStickyPosition();
+        }
     }
 
     private void SetStatus(string kind, string? message)
@@ -232,28 +394,46 @@ public partial class MainWindow : Window
         }
 
         StatusText.Text = message;
+        ApplyBannerPalette(StatusBanner, StatusText, StatusIconPath, kind);
+        StatusBanner.Visibility = Visibility.Visible;
+    }
+
+    private void SetSearchStatus(string kind, string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            SearchStatusBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        SearchStatusText.Text = message;
+        ApplyBannerPalette(SearchStatusBanner, SearchStatusText, SearchStatusIcon, kind);
+        SearchStatusBanner.Visibility = Visibility.Visible;
+    }
+
+    private void ApplyBannerPalette(Border banner, TextBlock text, System.Windows.Shapes.Path? icon, string kind)
+    {
         if (kind == "error")
         {
-            StatusBanner.SetResourceReference(Border.BackgroundProperty, "RoseSoftBrush");
-            StatusBanner.SetResourceReference(Border.BorderBrushProperty, "RoseBrush");
-            StatusText.SetResourceReference(TextBlock.ForegroundProperty, "RoseBrush");
-            StatusIconPath.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "RoseBrush");
+            banner.SetResourceReference(Border.BackgroundProperty, "RoseSoftBrush");
+            banner.SetResourceReference(Border.BorderBrushProperty, "RoseBrush");
+            text.SetResourceReference(TextBlock.ForegroundProperty, "RoseBrush");
+            icon?.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "RoseBrush");
         }
         else if (kind == "warning")
         {
-            StatusBanner.SetResourceReference(Border.BackgroundProperty, "AccentSoftBrush");
-            StatusBanner.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
-            StatusText.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
-            StatusIconPath.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentBrush");
+            banner.SetResourceReference(Border.BackgroundProperty, "AccentSoftBrush");
+            banner.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            text.SetResourceReference(TextBlock.ForegroundProperty, "AccentTextBrush");
+            icon?.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentTextBrush");
         }
         else
         {
-            StatusBanner.SetResourceReference(Border.BackgroundProperty, "BgElevatedBrush");
-            StatusBanner.SetResourceReference(Border.BorderBrushProperty, "BorderBrushTheme");
-            StatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-            StatusIconPath.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentBrush");
+            banner.SetResourceReference(Border.BackgroundProperty, "BgElevatedBrush");
+            banner.SetResourceReference(Border.BorderBrushProperty, "BorderBrushTheme");
+            text.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            icon?.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentBrush");
         }
-        StatusBanner.Visibility = Visibility.Visible;
     }
 
     private void SaveSearchHistory(string query)
@@ -265,39 +445,88 @@ public partial class MainWindow : Window
             {
                 list.Add(item);
             }
-            if (list.Count >= 8) break;
+            if (list.Count >= 10) break;
         }
         CaptureWindowLayout();
         _config.SearchHistory = list;
         _config = _configService.Save(_config);
-        RenderHistoryBar();
+        RenderHistoryList();
+        RefreshSettingsDashboard();
     }
 
-    private void RenderHistoryBar()
+    private void RenderHistoryList()
     {
-        HistoryWrap.Children.Clear();
-        if (_config.SearchHistory.Count == 0)
-        {
-            HistoryBar.Visibility = Visibility.Collapsed;
-            return;
-        }
+        if (HistoryListHost == null || ClearHistoryBtn == null || NoHistoryText == null) return;
+        HistoryListHost.Children.Clear();
+        var hasHistory = _config.SearchHistory.Count > 0;
+        ClearHistoryBtn.Visibility = hasHistory ? Visibility.Visible : Visibility.Collapsed;
+        NoHistoryText.Visibility = hasHistory ? Visibility.Collapsed : Visibility.Visible;
 
-        HistoryBar.Visibility = Visibility.Visible;
+        if (!hasHistory) return;
+
         foreach (var q in _config.SearchHistory)
         {
+            var rowGrid = new Grid();
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var histIcon = new System.Windows.Shapes.Path
+            {
+                Data = (Geometry)FindResource("IconHistory"),
+                Stretch = Stretch.Uniform,
+                Width = 15,
+                Height = 15,
+                Margin = new Thickness(0, 0, 12, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            histIcon.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "TextMutedBrush");
+            Grid.SetColumn(histIcon, 0);
+            rowGrid.Children.Add(histIcon);
+
+            var textTb = new TextBlock
+            {
+                Text = q,
+                FontSize = 14,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 16, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            textTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            Grid.SetColumn(textTb, 1);
+            rowGrid.Children.Add(textTb);
+
+            var arrowIcon = new System.Windows.Shapes.Path
+            {
+                Data = (Geometry)FindResource("IconArrowTopLeft"),
+                Stretch = Stretch.Uniform,
+                Width = 13,
+                Height = 13,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Opacity = 0.65
+            };
+            arrowIcon.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "TextMutedBrush");
+            Grid.SetColumn(arrowIcon, 2);
+            rowGrid.Children.Add(arrowIcon);
+
             var btn = new Button
             {
-                Style = (Style)FindResource("SmallActionButtonStyle"),
-                Content = q,
-                Tag = q,
-                Margin = new Thickness(0, 0, 6, 0)
+                Style = (Style)FindResource("SecondaryButtonStyle"),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(8, 10, 10, 10),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Content = rowGrid,
+                Margin = new Thickness(0, 0, 0, 2)
             };
             btn.Click += async (_, _) =>
             {
                 SearchInputBox.Text = q;
                 await PerformSearchAsync(q);
             };
-            HistoryWrap.Children.Add(btn);
+            HistoryListHost.Children.Add(btn);
         }
     }
 
@@ -333,11 +562,24 @@ public partial class MainWindow : Window
         _mode = "search";
         _activeBangumiId = "";
         _activeBangumiTitle = "";
-        _selectedIds.Clear();
-        ResetAllFilters();
-        RenderFilterRows();
-        SetStatus("", null);
-        SetLoadingState(true, "正在从蜜柑计划抓取番剧与磁链...");
+        _rawSearchItems = new List<TorrentItem>();
+
+        if (_currentView != "search")
+        {
+            SwitchView("search");
+        }
+
+        SearchPillBorder.MaxWidth = 1160;
+        SearchIdlePanel.Visibility = Visibility.Collapsed;
+        SearchResultsPanel.Visibility = Visibility.Visible;
+        OpenRawSearchTorrentsBtn.Visibility = Visibility.Collapsed;
+        _bangumiCards.Clear();
+        SearchResultCountText.Text = "正在搜索...";
+        SearchEmptyTitle.Text = $"正在搜索「{q}」...";
+        SearchEmptyDesc.Text = "正在从蜜柑计划抓取番剧海报与资源信息";
+        SearchEmptyPanel.Visibility = Visibility.Visible;
+        SetSearchStatus("", null);
+        SearchBtn.IsEnabled = false;
 
         try
         {
@@ -349,19 +591,40 @@ public partial class MainWindow : Window
             foreach (var bg in res.Bangumis)
             {
                 bg.IsFavorite = IsBangumiFavorited(bg.Id);
+                bg.WatchStatus = GetFavoriteWatchStatus(bg.Id);
                 _bangumiCards.Add(bg);
             }
-            _ = LoadBangumiCoversAsync(_bangumiCards.ToList(), ct);
+            _rawSearchItems = res.Items;
 
-            _rawItems = res.Items;
             if (res.Warnings.Count > 0)
             {
-                SetStatus("warning", string.Join("；", res.Warnings));
+                SetSearchStatus("warning", string.Join("；", res.Warnings));
             }
 
-            SetLoadingState(false);
-            RenderBangumiSection();
-            ApplyFiltersAndSort();
+            if (_bangumiCards.Count > 0)
+            {
+                SearchEmptyPanel.Visibility = Visibility.Collapsed;
+                SearchResultCountText.Text = $"{_bangumiCards.Count} 部番剧  ·  点击海报进入磁链筛选";
+                if (_rawSearchItems.Count > 0)
+                {
+                    OpenRawSearchTorrentsText.Text = $"直接筛选匹配的 {_rawSearchItems.Count} 条磁链";
+                    OpenRawSearchTorrentsBtn.Visibility = Visibility.Visible;
+                }
+                _ = LoadBangumiCoversAsync(_bangumiCards.ToList(), ct);
+            }
+            else if (_rawSearchItems.Count > 0)
+            {
+                // No poster cards returned (e.g. RSS-only search); jump directly to magnet filter with raw search items
+                SearchResultCountText.Text = $"找到 {_rawSearchItems.Count} 条直接匹配的磁链";
+                OpenRawSearchResultsInDetail();
+            }
+            else
+            {
+                SearchResultCountText.Text = "0 部番剧";
+                SearchEmptyTitle.Text = $"未找到与「{q}」相关的番剧";
+                SearchEmptyDesc.Text = "请尝试简化关键词，或在右上角切换「仅 RSS 搜索」";
+                SearchEmptyPanel.Visibility = Visibility.Visible;
+            }
         }
         catch (OperationCanceledException)
         {
@@ -369,13 +632,33 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetLoadingState(false);
-            _rawItems = new List<TorrentItem>();
-            _filteredItems = new List<TorrentItem>();
-            SetStatus("error", $"搜索失败：{ex.Message}");
-            RenderBangumiSection();
-            ApplyFiltersAndSort();
+            SearchResultCountText.Text = "搜索失败";
+            SearchEmptyTitle.Text = "搜索出错";
+            SearchEmptyDesc.Text = "可在「设置 -> 网络与镜像源」切换镜像站 (mikanime.tv) 或检查代理后重试";
+            SearchEmptyPanel.Visibility = Visibility.Visible;
+            SetSearchStatus("error", $"搜索失败：{ex.Message}");
         }
+        finally
+        {
+            SearchBtn.IsEnabled = true;
+        }
+    }
+
+    private void OpenRawSearchResultsInDetail()
+    {
+        _mode = "search";
+        _activeBangumiId = "";
+        _activeBangumiTitle = $"搜索：{_currentQuery}";
+        _activeBangumiCard = null;
+        DetailCoverImage.Source = null;
+        _rawItems = _rawSearchItems;
+        _selectedIds.Clear();
+        ResetAllFilters();
+        SetStatus("", null);
+        _detailReturnView = "search";
+        UpdateDetailHeaderUi();
+        SwitchView("detail");
+        ApplyFiltersAndSort();
     }
 
     private async Task LoadBangumiDetailAsync(string bangumiId, BangumiCard? sourceCard = null)
@@ -397,20 +680,22 @@ public partial class MainWindow : Window
             Id = bangumiId,
             Title = _activeBangumiTitle,
             PageUrl = $"{_config.BaseUrl}/Home/Bangumi/{bangumiId}",
-            IsFavorite = IsBangumiFavorited(bangumiId)
+            IsFavorite = IsBangumiFavorited(bangumiId),
+            WatchStatus = GetFavoriteWatchStatus(bangumiId)
         };
         DetailCoverImage.Source = matched?.CoverImage;
-        foreach (var card in _bangumiCards)
-        {
-            card.IsActive = card.Id == bangumiId;
-        }
 
+        _rawItems = new List<TorrentItem>();
+        _filteredItems = new List<TorrentItem>();
         _selectedIds.Clear();
         ResetAllFilters();
         RenderFilterRows();
         SetStatus("", null);
-        SetLoadingState(true, "正在展开该番剧全部字幕组与剧集...");
-        RenderBangumiSection();
+        UpdateDetailHeaderUi();
+
+        SwitchView("detail");
+        MainPageScroller.ScrollToHome();
+        SetDetailLoadingState(true, "正在展开该番剧全部字幕组与剧集...");
 
         try
         {
@@ -426,7 +711,8 @@ public partial class MainWindow : Window
                 UpdateText = _activeBangumiCard?.UpdateText ?? "",
                 SeasonLabel = _activeBangumiCard?.SeasonLabel ?? "",
                 CoverImage = matched?.CoverImage,
-                IsFavorite = IsBangumiFavorited(bangumiId)
+                IsFavorite = IsBangumiFavorited(bangumiId),
+                WatchStatus = GetFavoriteWatchStatus(bangumiId)
             };
             _rawItems = detail.Items;
 
@@ -446,8 +732,8 @@ public partial class MainWindow : Window
                 SetStatus("warning", string.Join("；", detail.Warnings));
             }
 
-            SetLoadingState(false);
-            RenderBangumiSection();
+            SetDetailLoadingState(false);
+            UpdateDetailHeaderUi();
             ApplyFiltersAndSort();
         }
         catch (OperationCanceledException)
@@ -456,8 +742,10 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            SetLoadingState(false);
+            SetDetailLoadingState(false);
             SetStatus("error", $"加载番剧详情失败：{ex.Message}");
+            UpdateDetailHeaderUi();
+            ApplyFiltersAndSort();
         }
     }
 
@@ -496,53 +784,36 @@ public partial class MainWindow : Window
         await Task.WhenAll(tasks);
     }
 
-    private void SetLoadingState(bool loading, string? message = null)
+    private void SetDetailLoadingState(bool loading, string? message = null)
     {
-        SearchBtn.IsEnabled = !loading;
         if (loading)
         {
             ResultSummaryText.Text = message ?? "正在抓取数据...";
+            DetailSubText.Text = message ?? "正在抓取剧集与磁链...";
             ResultsListHost.Children.Clear();
             EmptyTitleText.Text = "正在抓取并解析...";
-            EmptyDescText.Text = "如遇连接较慢，可在右上角「网络设置」切换镜像站 (mikanime.tv) 或代理模式";
+            EmptyDescText.Text = "如遇连接较慢，可前往「设置 -> 网络与镜像源」切换镜像站 (mikanime.tv) 或代理模式";
             EmptyStatePanel.Visibility = Visibility.Visible;
         }
     }
 
-    private void RenderBangumiSection()
+    private void UpdateDetailHeaderUi()
     {
-        if (_bangumiCards.Count == 0 && _mode != "bangumi")
+        BackToSearchBtnText.Text = _detailReturnView switch
         {
-            BangumiSection.Visibility = Visibility.Collapsed;
-            return;
-        }
+            "recommend" => "返回季度选番",
+            "favorites" => "返回追番",
+            _ => "返回搜索结果"
+        };
+        DetailTitleText.Text = string.IsNullOrWhiteSpace(_activeBangumiTitle) ? "番剧详情" : _activeBangumiTitle;
+        DetailSubText.Text = _mode == "search"
+            ? $"搜索关键词「{_currentQuery}」· 共 {_rawItems.Count} 条磁链资源"
+            : $"共抓取 {_rawItems.Count} 条磁链资源";
 
-        BangumiSection.Visibility = Visibility.Visible;
-        if (_mode == "bangumi")
-        {
-            BackToSearchBtn.Visibility = _bangumiOriginTab == "search" && string.IsNullOrWhiteSpace(_currentQuery)
-                ? Visibility.Collapsed
-                : Visibility.Visible;
-            BackToSearchBtnText.Text = _bangumiOriginTab switch
-            {
-                "recommend" => "返回推荐列表",
-                "favorites" => "返回我的收藏",
-                _ => "返回搜索结果"
-            };
-            BangumiSectionTitle.Text = $"番剧详情：{_activeBangumiTitle}";
-            BangumiDetailBanner.Visibility = Visibility.Visible;
-            DetailTitleText.Text = _activeBangumiTitle;
-            DetailSubText.Text = $"共抓取 {_rawItems.Count} 条磁链资源";
-            UpdateDetailFavoriteButtonUi();
-            BangumiCardsScroller.Visibility = Visibility.Collapsed;
-        }
-        else
-        {
-            BackToSearchBtn.Visibility = Visibility.Collapsed;
-            BangumiSectionTitle.Text = $"匹配到的番剧条目 ({_bangumiCards.Count})";
-            BangumiDetailBanner.Visibility = Visibility.Collapsed;
-            BangumiCardsScroller.Visibility = Visibility.Visible;
-        }
+        var hasBangumiId = !string.IsNullOrWhiteSpace(_activeBangumiId);
+        DetailFavoriteBtn.Visibility = hasBangumiId ? Visibility.Visible : Visibility.Collapsed;
+        DetailOpenMikanBtn.Visibility = hasBangumiId ? Visibility.Visible : Visibility.Collapsed;
+        UpdateDetailFavoriteButtonUi();
     }
 
     private UIElement CreateFilterCategoryBlock(FilterDefinition def)
@@ -570,7 +841,7 @@ public partial class MainWindow : Window
             }
         }
 
-        var rowGrid = new Grid { Margin = new Thickness(0, 0, 0, 2) };
+        var rowGrid = new Grid { Margin = new Thickness(0, 0, 0, 3) };
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -579,7 +850,7 @@ public partial class MainWindow : Window
             Text = def.Label,
             FontSize = 12,
             FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 5, 0, 0),
+            Margin = new Thickness(0, 6, 0, 0),
             VerticalAlignment = VerticalAlignment.Top
         };
         label.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -715,8 +986,8 @@ public partial class MainWindow : Window
 
         var badge = new Border
         {
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(7, 2, 7, 2),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 2, 8, 2),
             Margin = new Thickness(0, 0, 5, 4),
             ToolTip = tooltip,
             Child = tb
@@ -738,10 +1009,10 @@ public partial class MainWindow : Window
 
         var card = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(14),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(11, 9, 11, 9),
-            Margin = new Thickness(0, 0, 0, 7)
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 0, 0, 8)
         };
         card.SetResourceReference(Border.BackgroundProperty, isChecked ? selectedBgKey : defaultBgKey);
         card.SetResourceReference(Border.BorderBrushProperty, isChecked ? selectedBorderKey : defaultBorderKey);
@@ -758,35 +1029,25 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 2, 10, 0)
         };
-        cb.Checked += (_, _) =>
-        {
-            _selectedIds.Add(item.Id);
-            card.SetResourceReference(Border.BackgroundProperty, selectedBgKey);
-            card.SetResourceReference(Border.BorderBrushProperty, selectedBorderKey);
-            UpdateSelectionSummary();
-            RenderOrganizer();
-        };
-        cb.Unchecked += (_, _) =>
-        {
-            _selectedIds.Remove(item.Id);
-            card.SetResourceReference(Border.BackgroundProperty, defaultBgKey);
-            card.SetResourceReference(Border.BorderBrushProperty, defaultBorderKey);
-            UpdateSelectionSummary();
-            RenderOrganizer();
-        };
         Grid.SetColumn(cb, 0);
         grid.Children.Add(cb);
 
         var center = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
         Grid.SetColumn(center, 1);
 
-        var topLine = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
+        var topLine = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+        topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         if (item.HasEpisode)
         {
-            topLine.Children.Add(CreateBadge(
+            var epBadge = CreateBadge(
                 item.EpisodeDisplay,
                 item.IsBatch ? "PurpleBrush" : "AccentTextBrush",
-                item.IsBatch ? "PurpleSoftBrush" : "AccentSoftBrush"));
+                item.IsBatch ? "PurpleSoftBrush" : "AccentSoftBrush");
+            epBadge.Margin = new Thickness(0, 1, 7, 0);
+            epBadge.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetColumn(epBadge, 0);
+            topLine.Children.Add(epBadge);
         }
         var titleTb = new TextBlock
         {
@@ -797,19 +1058,56 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
         titleTb.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+        Grid.SetColumn(titleTb, 1);
         topLine.Children.Add(titleTb);
         center.Children.Add(topLine);
 
         var badges = new WrapPanel();
+        var neutralBadges = new List<Border>();
+        var currentNeutralBgKey = isChecked ? "RowBadgeSelectedBgBrush" : neutralBadgeBgKey;
         if (item.HasResolution) badges.Children.Add(CreateBadge(item.Resolution, "BlueBrush", "BlueSoftBrush"));
         if (item.HasFormat) badges.Children.Add(CreateBadge(item.FormatDisplay, "GreenBrush", "GreenSoftBrush", item.FormatInferred ? "由内封/外挂标签自动推断为 MKV" : null));
         if (item.HasSubtitleLang) badges.Children.Add(CreateBadge(item.SubtitleLang, "AccentTextBrush", "AccentSoftBrush"));
         if (item.HasSubtitleType) badges.Children.Add(CreateBadge(item.SubtitleType, "PurpleBrush", "PurpleSoftBrush"));
-        if (item.HasCodec) badges.Children.Add(CreateBadge(item.Codec, "TextMutedBrush", neutralBadgeBgKey));
-        if (item.HasSource) badges.Children.Add(CreateBadge(item.Source, "TextMutedBrush", neutralBadgeBgKey));
-        if (!string.IsNullOrWhiteSpace(item.Subgroup)) badges.Children.Add(CreateBadge(item.Subgroup, "TextMutedBrush", neutralBadgeBgKey));
+        if (item.HasCodec)
+        {
+            var b = CreateBadge(item.Codec, "TextMutedBrush", currentNeutralBgKey);
+            neutralBadges.Add(b);
+            badges.Children.Add(b);
+        }
+        if (item.HasSource)
+        {
+            var b = CreateBadge(item.Source, "TextMutedBrush", currentNeutralBgKey);
+            neutralBadges.Add(b);
+            badges.Children.Add(b);
+        }
+        if (!string.IsNullOrWhiteSpace(item.Subgroup))
+        {
+            var b = CreateBadge(item.Subgroup, "TextMutedBrush", currentNeutralBgKey);
+            neutralBadges.Add(b);
+            badges.Children.Add(b);
+        }
         center.Children.Add(badges);
         grid.Children.Add(center);
+
+        cb.Checked += (_, _) =>
+        {
+            _selectedIds.Add(item.Id);
+            card.SetResourceReference(Border.BackgroundProperty, selectedBgKey);
+            card.SetResourceReference(Border.BorderBrushProperty, selectedBorderKey);
+            foreach (var b in neutralBadges) b.SetResourceReference(Border.BackgroundProperty, "RowBadgeSelectedBgBrush");
+            UpdateSelectionSummary();
+            RenderOrganizer();
+        };
+        cb.Unchecked += (_, _) =>
+        {
+            _selectedIds.Remove(item.Id);
+            card.SetResourceReference(Border.BackgroundProperty, defaultBgKey);
+            card.SetResourceReference(Border.BorderBrushProperty, defaultBorderKey);
+            foreach (var b in neutralBadges) b.SetResourceReference(Border.BackgroundProperty, neutralBadgeBgKey);
+            UpdateSelectionSummary();
+            RenderOrganizer();
+        };
 
         var right = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(right, 2);
@@ -915,7 +1213,7 @@ public partial class MainWindow : Window
         {
             Style = (Style)FindResource("SmallActionButtonStyle"),
             Content = panel,
-            Padding = new Thickness(8, 4, 8, 4)
+            Padding = new Thickness(9, 4, 9, 4)
         };
         btn.SetResourceReference(Control.BackgroundProperty, bgKey);
         btn.SetResourceReference(Control.BorderBrushProperty, borderKey);
@@ -935,7 +1233,7 @@ public partial class MainWindow : Window
         if (_mode == "idle")
         {
             EmptyTitleText.Text = "准备就绪";
-            EmptyDescText.Text = "在上方搜索框输入番剧名字（支持中文、日文或英文），例如：葬送的芙莉莲、孤独摇滚";
+            EmptyDescText.Text = "点击任意番剧海报即可查看全部字幕组与剧集磁链";
             EmptyStatePanel.Visibility = Visibility.Visible;
             return;
         }
@@ -946,7 +1244,7 @@ public partial class MainWindow : Window
         {
             EmptyTitleText.Text = _rawItems.Count == 0 ? "未找到相关磁链资源" : "当前筛选条件下无匹配结果";
             EmptyDescText.Text = _rawItems.Count == 0
-                ? "请尝试简化番剧关键词，或切换为「仅 RSS 搜索」"
+                ? "请返回重试或切换为「仅 RSS 搜索」"
                 : "请减少部分筛选条件，或点击「重置筛选」";
             EmptyStatePanel.Visibility = Visibility.Visible;
             return;
@@ -962,9 +1260,9 @@ public partial class MainWindow : Window
                 var header = new Border
                 {
                     BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(8),
-                    Padding = new Thickness(11, 7, 11, 7),
-                    Margin = new Thickness(0, 4, 0, 6)
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(12, 8, 12, 8),
+                    Margin = new Thickness(0, 6, 0, 8)
                 };
                 header.SetResourceReference(Border.BackgroundProperty, "BgElevatedBrush");
                 header.SetResourceReference(Border.BorderBrushProperty, "BorderBrushTheme");
@@ -1104,7 +1402,134 @@ public partial class MainWindow : Window
         return string.Concat(name.Select(c => System.IO.Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
     }
 
-    // UI Event Handlers
+    // Custom WindowChrome & Caption Controls
+    private void UpdateWindowChromeState()
+    {
+        if (RootChromeGrid == null || WinMaxIconPath == null || WinMaxBtn == null) return;
+        var isMax = WindowState == WindowState.Maximized;
+        RootChromeGrid.Margin = isMax ? new Thickness(7) : new Thickness(0);
+        WinMaxIconPath.Data = (Geometry)FindResource(isMax ? "IconWinRestore" : "IconWinMaximize");
+        WinMaxBtn.ToolTip = isMax ? "向下还原" : "最大化";
+    }
+
+    private void Window_StateChanged(object? sender, EventArgs e) => UpdateWindowChromeState();
+
+    private void WinMinBtn_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void WinMaxBtn_Click(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void WinCloseBtn_Click(object sender, RoutedEventArgs e) => Close();
+
+    private static bool IsInteractiveOrigin(DependencyObject? origin)
+    {
+        var cur = origin;
+        while (cur != null)
+        {
+            if (cur is ButtonBase or TextBoxBase or ComboBox or Selector or ScrollBar or Thumb)
+            {
+                return true;
+            }
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
+    }
+
+    private void HandleChromeDragOrMaximize(MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || IsInteractiveOrigin(e.OriginalSource as DependencyObject))
+        {
+            return;
+        }
+        if (e.ClickCount == 2)
+        {
+            WinMaxBtn_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+        if (e.ButtonState == MouseButtonState.Pressed)
+        {
+            try
+            {
+                DragMove();
+                e.Handled = true;
+            }
+            catch
+            {
+                // Ignore transient DragMove state errors
+            }
+        }
+    }
+
+    private void NavRailBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e) =>
+        HandleChromeDragOrMaximize(e);
+
+    private void MainContentShell_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.GetPosition(MainContentShell).Y > 68)
+        {
+            return;
+        }
+        HandleChromeDragOrMaximize(e);
+    }
+
+    // Navigation Event Handlers
+    private void NavSearchFab_Click(object sender, RoutedEventArgs e)
+    {
+        _searchReturnView = _activeRootTab;
+        SwitchView("search");
+    }
+
+    private void NavTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_isSwitchingNavTab || !IsLoaded) return;
+        if (sender is RadioButton rb && rb.Uid is string tab)
+        {
+            SwitchView(tab);
+        }
+    }
+
+    private void SearchBackBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SwitchView(_searchReturnView is "recommend" or "favorites" or "settings" ? _searchReturnView : "recommend");
+    }
+
+    private void BackToSearchBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var target = _detailReturnView is "recommend" or "search" or "favorites" ? _detailReturnView : "recommend";
+        SwitchView(target);
+    }
+
+    private void OpenRawSearchTorrentsBtn_Click(object sender, RoutedEventArgs e) => OpenRawSearchResultsInDetail();
+
+    private void RecommendQueueJumpBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_rawItems.Count > 0 || !string.IsNullOrWhiteSpace(_activeBangumiId))
+        {
+            _detailReturnView = "recommend";
+            SwitchView("detail");
+        }
+        else
+        {
+            SwitchView("settings");
+            OpenSettingsSubPanel("queue");
+        }
+    }
+
+    private void DetailOpenMikanBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var url = _activeBangumiCard?.PageUrl;
+        if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(_activeBangumiId))
+        {
+            url = $"{_config.BaseUrl}/Home/Bangumi/{_activeBangumiId}";
+        }
+        if (!string.IsNullOrWhiteSpace(url))
+        {
+            LaunchUri(url);
+        }
+    }
+
+    // Search UI Handlers
     private async void SearchBtn_Click(object sender, RoutedEventArgs e) => await PerformSearchAsync(SearchInputBox.Text);
 
     private async void SearchInputBox_KeyDown(object sender, KeyEventArgs e)
@@ -1120,11 +1545,20 @@ public partial class MainWindow : Window
         var hasText = !string.IsNullOrEmpty(SearchInputBox.Text);
         SearchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
         ClearSearchBtn.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
+        if (!hasText && _currentView == "search" && _bangumiCards.Count == 0 && SearchResultsPanel.Visibility == Visibility.Visible)
+        {
+            SearchPillBorder.MaxWidth = 680;
+            SearchResultsPanel.Visibility = Visibility.Collapsed;
+            SearchIdlePanel.Visibility = Visibility.Visible;
+        }
     }
 
     private void ClearSearchBtn_Click(object sender, RoutedEventArgs e)
     {
         SearchInputBox.Text = "";
+        SearchPillBorder.MaxWidth = 680;
+        SearchResultsPanel.Visibility = Visibility.Collapsed;
+        SearchIdlePanel.Visibility = Visibility.Visible;
         SearchInputBox.Focus();
     }
 
@@ -1133,29 +1567,9 @@ public partial class MainWindow : Window
         CaptureWindowLayout();
         _config.SearchHistory.Clear();
         _config = _configService.Save(_config);
-        RenderHistoryBar();
-    }
-
-    private async void BangumiCard_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.Tag is string id && !string.IsNullOrEmpty(id))
-        {
-            _bangumiOriginTab = "search";
-            await LoadBangumiDetailAsync(id);
-        }
-    }
-
-    private async void BackToSearchBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_bangumiOriginTab is "recommend" or "favorites")
-        {
-            SwitchMainTab(_bangumiOriginTab);
-            return;
-        }
-        if (!string.IsNullOrWhiteSpace(_currentQuery))
-        {
-            await PerformSearchAsync(_currentQuery);
-        }
+        RenderHistoryList();
+        RefreshSettingsDashboard();
+        ShowToast("已清空搜索历史");
     }
 
     private void ResetAllFilters()
@@ -1211,10 +1625,12 @@ public partial class MainWindow : Window
         if (_suppressFilterEvents) return;
         ApplyFiltersAndSort();
     }
+
     private void SortCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (IsLoaded) ApplyFiltersAndSort();
     }
+
     private void ViewModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (IsLoaded) RenderResultsList();
@@ -1358,31 +1774,13 @@ public partial class MainWindow : Window
         _config.Theme = string.Equals(_config.Theme, "Light", StringComparison.OrdinalIgnoreCase) ? "Dark" : "Light";
         _config = _configService.Save(_config);
         ApplyCurrentTheme();
+        ShowToast(string.Equals(_config.Theme, "Light", StringComparison.OrdinalIgnoreCase) ? "已切换为浅色主题" : "已切换为深色主题");
     }
 
     private void SettingsBtn_Click(object sender, RoutedEventArgs e)
     {
-        CaptureWindowLayout();
-        var oldBase = _config.BaseUrl;
-        var oldProxyMode = _config.ProxyMode;
-        var oldProxyUrl = _config.ProxyUrl;
-        var win = new SettingsWindow(_config) { Owner = this };
-        if (win.ShowDialog() == true && win.SavedConfig != null)
-        {
-            _config = _configService.Save(win.SavedConfig);
-            _mikanService.UpdateConfig(_config);
-            if (!string.Equals(oldBase, _config.BaseUrl, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(oldProxyMode, _config.ProxyMode, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(oldProxyUrl, _config.ProxyUrl, StringComparison.OrdinalIgnoreCase))
-            {
-                _seasonCache.Clear();
-                _hasLoadedRecommendOnce = false;
-            }
-            SyncAllVisibleFavoriteStates();
-            RefreshFavoritesCollection();
-            UpdateQueueSummary();
-            ShowToast("网络与下载器设置已保存");
-        }
+        SwitchView("settings");
+        OpenSettingsSubPanel("pikpak");
     }
 
     private int AddItemsToDownloadQueue(IEnumerable<TorrentItem> items)
@@ -1427,6 +1825,13 @@ public partial class MainWindow : Window
         }
         DownloadPikPakBtn.IsEnabled = !isRunning && checkedCount > 0;
         CancelPikPakBtn.Visibility = isRunning ? Visibility.Visible : Visibility.Collapsed;
+
+        if (RecommendQueueJumpBtn != null && RecommendQueueJumpText != null)
+        {
+            RecommendQueueJumpBtn.Visibility = total > 0 ? Visibility.Visible : Visibility.Collapsed;
+            RecommendQueueJumpText.Text = $"队列 ({total})";
+        }
+        RefreshSettingsDashboard();
     }
 
     private void OpenPikPakBtn_Click(object sender, RoutedEventArgs e)
@@ -1479,6 +1884,7 @@ public partial class MainWindow : Window
         _downloadQueue.Clear();
         UpdateQueueSummary();
         RenderResultsList();
+        ShowToast("已清空下载队列");
     }
 
     private void RemoveQueueItemBtn_Click(object sender, RoutedEventArgs e)
@@ -1508,7 +1914,6 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // Validate magnets for silent background submission (never write magnets to clipboard so PikPak won't popup)
             var magnetPayload = PikPakService.BuildBackgroundMagnetPayload(targets);
             if (string.IsNullOrWhiteSpace(magnetPayload))
             {
@@ -1536,10 +1941,7 @@ public partial class MainWindow : Window
                 {
                     if (!Dispatcher.HasShutdownStarted)
                     {
-                        Dispatcher.BeginInvoke(() =>
-                        {
-                            DownloadPikPakBtnText.Text = globalMsg;
-                        });
+                        Dispatcher.BeginInvoke(() => DownloadPikPakBtnText.Text = globalMsg);
                     }
                 },
                 (task, statusText, pct, detail) =>
@@ -1567,7 +1969,7 @@ public partial class MainWindow : Window
             if (res.NeedsAccessibilityRestart)
             {
                 var answer = MessageBox.Show(
-                    "磁链已成功提交到 PikPak 云下载！\n当前运行的 PikPak 未启用界面元素识别，无法自动进入 My Pack 点击「下载到设备」。\n\n是否立即以自动识别模式重启 PikPak，并继续自动将本次番剧下载到设备？",
+                    "磁链已成功提交到 PikPak 云下载！\n当前运行的 PikPak 未启用界面元素识别，无法自动进入目标文件夹点击「下载到设备」。\n\n是否立即以自动识别模式重启 PikPak，并继续自动将本次番剧下载到设备？",
                     "蜜柑磁链助手",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Question);
@@ -1588,10 +1990,7 @@ public partial class MainWindow : Window
                         {
                             if (!Dispatcher.HasShutdownStarted)
                             {
-                                Dispatcher.BeginInvoke(() =>
-                                {
-                                    DownloadPikPakBtnText.Text = globalMsg;
-                                });
+                                Dispatcher.BeginInvoke(() => DownloadPikPakBtnText.Text = globalMsg);
                             }
                         },
                         (task, statusText, pct, detail) =>
@@ -1625,18 +2024,12 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            foreach (var task in targets)
-            {
-                task.IsActive = false;
-            }
+            foreach (var task in targets) task.IsActive = false;
             ShowToast("已停止自动操作");
         }
         catch (Exception ex)
         {
-            foreach (var task in targets)
-            {
-                task.IsActive = false;
-            }
+            foreach (var task in targets) task.IsActive = false;
             ShowToast($"执行失败：{ex.Message}");
         }
         finally
@@ -1647,19 +2040,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void BangumiCardsScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-    {
-        if (Keyboard.Modifiers == ModifierKeys.Shift)
-        {
-            BangumiCardsScroller.ScrollToHorizontalOffset(BangumiCardsScroller.HorizontalOffset - e.Delta);
-            e.Handled = true;
-            return;
-        }
-
-        MainPageScroller.ScrollToVerticalOffset(MainPageScroller.VerticalOffset - e.Delta);
-        e.Handled = true;
-    }
-
+    // Sticky Right Panel + Scroll-to-Top FAB
     public static double ComputeStickyVerticalOffset(
         double workspaceTopInViewport,
         double workspaceHeight,
@@ -1740,8 +2121,33 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private bool _isSwitchingNavTab;
+    private void PageScroller_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (ReferenceEquals(sender, RecommendPageScroller))
+        {
+            UpdateScrollTopFab(RecommendPageScroller, RecommendScrollTopBtn);
+        }
+        else if (ReferenceEquals(sender, SearchPageScroller))
+        {
+            UpdateScrollTopFab(SearchPageScroller, SearchScrollTopBtn);
+        }
+    }
 
+    private static void UpdateScrollTopFab(ScrollViewer scroller, Button fab)
+    {
+        if (scroller == null || fab == null) return;
+        var shouldShow = scroller.VerticalOffset > 220;
+        var isShown = fab.IsHitTestVisible;
+        if (shouldShow == isShown) return;
+
+        fab.IsHitTestVisible = shouldShow;
+        fab.BeginAnimation(OpacityProperty, new DoubleAnimation(shouldShow ? 1.0 : 0.0, TimeSpan.FromMilliseconds(160)));
+    }
+
+    private void RecommendScrollTopBtn_Click(object sender, RoutedEventArgs e) => RecommendPageScroller.ScrollToHome();
+    private void SearchScrollTopBtn_Click(object sender, RoutedEventArgs e) => SearchPageScroller.ScrollToHome();
+
+    // Recommend Seasonal Picker
     private static string SeasonDisplayName(string season) => season switch
     {
         "冬" => "冬季番组",
@@ -1783,53 +2189,6 @@ public partial class MainWindow : Window
         SeasonAutumnRadio.IsChecked = season == "秋";
     }
 
-    private void NavTab_Checked(object sender, RoutedEventArgs e)
-    {
-        if (_isSwitchingNavTab || SearchHeaderPanel == null || MainPageScroller == null ||
-            RecommendPageScroller == null || FavoritesPageScroller == null)
-        {
-            return;
-        }
-        if (sender is RadioButton rb && rb.Tag is string tab)
-        {
-            SwitchMainTab(tab);
-        }
-    }
-
-    private void SwitchMainTab(string tab)
-    {
-        _activeNavTab = tab;
-        _isSwitchingNavTab = true;
-        try
-        {
-            NavSearchTab.IsChecked = tab == "search";
-            NavRecommendTab.IsChecked = tab == "recommend";
-            NavFavoritesTab.IsChecked = tab == "favorites";
-        }
-        finally
-        {
-            _isSwitchingNavTab = false;
-        }
-
-        SearchHeaderPanel.Visibility = tab == "search" ? Visibility.Visible : Visibility.Collapsed;
-        MainPageScroller.Visibility = tab == "search" ? Visibility.Visible : Visibility.Collapsed;
-        RecommendPageScroller.Visibility = tab == "recommend" ? Visibility.Visible : Visibility.Collapsed;
-        FavoritesPageScroller.Visibility = tab == "favorites" ? Visibility.Visible : Visibility.Collapsed;
-
-        if (tab == "recommend" && !_hasLoadedRecommendOnce)
-        {
-            _ = LoadRecommendSeasonAsync(_selectedYear, _selectedSeason, forceRefresh: false);
-        }
-        else if (tab == "favorites")
-        {
-            RefreshFavoritesCollection();
-        }
-        else if (tab == "search")
-        {
-            UpdateRightStickyPosition();
-        }
-    }
-
     private void ShowRecommendStatus(string kind, string? message)
     {
         if (string.IsNullOrWhiteSpace(message))
@@ -1839,27 +2198,7 @@ public partial class MainWindow : Window
         }
 
         RecommendStatusText.Text = message;
-        if (kind == "error")
-        {
-            RecommendStatusBanner.SetResourceReference(Border.BackgroundProperty, "RoseSoftBrush");
-            RecommendStatusBanner.SetResourceReference(Border.BorderBrushProperty, "RoseBrush");
-            RecommendStatusText.SetResourceReference(TextBlock.ForegroundProperty, "RoseBrush");
-            RecommendStatusIcon.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "RoseBrush");
-        }
-        else if (kind == "warning")
-        {
-            RecommendStatusBanner.SetResourceReference(Border.BackgroundProperty, "AccentSoftBrush");
-            RecommendStatusBanner.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
-            RecommendStatusText.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
-            RecommendStatusIcon.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentBrush");
-        }
-        else
-        {
-            RecommendStatusBanner.SetResourceReference(Border.BackgroundProperty, "BgElevatedBrush");
-            RecommendStatusBanner.SetResourceReference(Border.BorderBrushProperty, "BorderBrushTheme");
-            RecommendStatusText.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
-            RecommendStatusIcon.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentBrush");
-        }
+        ApplyBannerPalette(RecommendStatusBanner, RecommendStatusText, RecommendStatusIcon, kind);
         RecommendStatusBanner.Visibility = Visibility.Visible;
     }
 
@@ -1911,6 +2250,7 @@ public partial class MainWindow : Window
             }
 
             ApplyRecommendFilter();
+            RefreshSettingsDashboard();
             _ = LoadBangumiCoversAsync(res.Bangumis.ToList(), ct);
         }
         catch (OperationCanceledException)
@@ -1923,7 +2263,7 @@ public partial class MainWindow : Window
             _recommendCards.Clear();
             RecommendCountText.Text = "加载失败";
             RecommendEmptyTitle.Text = "季度番组抓取失败";
-            RecommendEmptyDesc.Text = "可在右上角「网络设置」切换镜像站 (mikanime.tv) 或检查代理设置后重试";
+            RecommendEmptyDesc.Text = "可前往「设置 -> 网络与镜像源」切换镜像站 (mikanime.tv) 或检查代理后重试";
             RecommendEmptyPanel.Visibility = Visibility.Visible;
             ShowRecommendStatus("error", $"获取 {year} {SeasonDisplayName(season)} 失败：{ex.Message}");
         }
@@ -1962,7 +2302,7 @@ public partial class MainWindow : Window
         }
         else if (list.Count == 0)
         {
-            RecommendCountText.Text = $"筛选后 0 / 共 {_currentSeasonAllCards.Count} 部";
+            RecommendCountText.Text = $"筛选 0 / 共 {_currentSeasonAllCards.Count} 部";
             RecommendEmptyTitle.Text = "当前季度中没有匹配关键词的番剧";
             RecommendEmptyDesc.Text = "请清空筛选关键词或切换其他季度";
             RecommendEmptyPanel.Visibility = Visibility.Visible;
@@ -2001,62 +2341,118 @@ public partial class MainWindow : Window
 
     private void RecommendFilterBox_TextChanged(object sender, TextChangedEventArgs e) => ApplyRecommendFilter();
 
+    // Favorites / 追番
     private bool IsBangumiFavorited(string? bangumiId)
     {
         if (string.IsNullOrWhiteSpace(bangumiId)) return false;
         return _config.FavoriteBangumis.Any(f => string.Equals(f.Id, bangumiId, StringComparison.Ordinal));
     }
 
+    private string GetFavoriteWatchStatus(string? bangumiId)
+    {
+        if (string.IsNullOrWhiteSpace(bangumiId)) return "watching";
+        var found = _config.FavoriteBangumis.FirstOrDefault(f => string.Equals(f.Id, bangumiId, StringComparison.Ordinal));
+        return BangumiCard.NormalizeWatchStatus(found?.WatchStatus);
+    }
+
     private void SyncFavoriteFlags(IEnumerable<BangumiCard> cards)
     {
-        var favIds = _config.FavoriteBangumis.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
+        var favMap = _config.FavoriteBangumis.ToDictionary(f => f.Id, f => BangumiCard.NormalizeWatchStatus(f.WatchStatus), StringComparer.Ordinal);
         foreach (var card in cards)
         {
-            card.IsFavorite = favIds.Contains(card.Id);
+            if (favMap.TryGetValue(card.Id, out var status))
+            {
+                card.IsFavorite = true;
+                card.WatchStatus = status;
+            }
+            else
+            {
+                card.IsFavorite = false;
+            }
         }
     }
 
     private void SyncAllVisibleFavoriteStates()
     {
-        var favIds = _config.FavoriteBangumis.Select(f => f.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var c in _bangumiCards) c.IsFavorite = favIds.Contains(c.Id);
-        foreach (var c in _recommendCards) c.IsFavorite = favIds.Contains(c.Id);
-        foreach (var c in _currentSeasonAllCards) c.IsFavorite = favIds.Contains(c.Id);
-        foreach (var list in _seasonCache.Values)
+        var favMap = _config.FavoriteBangumis.ToDictionary(f => f.Id, f => BangumiCard.NormalizeWatchStatus(f.WatchStatus), StringComparer.Ordinal);
+        void ApplyMap(IEnumerable<BangumiCard> list)
         {
-            foreach (var c in list) c.IsFavorite = favIds.Contains(c.Id);
+            foreach (var c in list)
+            {
+                if (favMap.TryGetValue(c.Id, out var st))
+                {
+                    c.IsFavorite = true;
+                    c.WatchStatus = st;
+                }
+                else
+                {
+                    c.IsFavorite = false;
+                }
+            }
         }
+
+        ApplyMap(_bangumiCards);
+        ApplyMap(_recommendCards);
+        ApplyMap(_currentSeasonAllCards);
+        foreach (var list in _seasonCache.Values) ApplyMap(list);
+
         if (_activeBangumiCard != null)
         {
-            _activeBangumiCard.IsFavorite = favIds.Contains(_activeBangumiCard.Id);
+            if (favMap.TryGetValue(_activeBangumiCard.Id, out var st))
+            {
+                _activeBangumiCard.IsFavorite = true;
+                _activeBangumiCard.WatchStatus = st;
+            }
+            else
+            {
+                _activeBangumiCard.IsFavorite = false;
+            }
         }
         UpdateDetailFavoriteButtonUi();
     }
 
     private void UpdateDetailFavoriteButtonUi()
     {
-        if (DetailFavIconPath == null || DetailFavText == null) return;
+        if (DetailFavIconPath == null || DetailFavText == null || DetailWatchStatusCombo == null) return;
         var isFav = IsBangumiFavorited(_activeBangumiId);
-        DetailFavIconPath.Data = (Geometry)FindResource(isFav ? "IconStarFilled" : "IconStarOutline");
+        DetailFavIconPath.Data = (Geometry)FindResource(isFav ? "IconHeartFilled" : "IconHeartOutline");
         if (isFav)
         {
-            var gold = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
-            gold.Freeze();
-            DetailFavIconPath.Fill = gold;
-            DetailFavText.Text = "已收藏";
+            var rose = new SolidColorBrush(Color.FromRgb(0xFB, 0x71, 0x85));
+            rose.Freeze();
+            DetailFavIconPath.Fill = rose;
+            DetailFavText.Text = "已追番";
+
+            var currentStatus = GetFavoriteWatchStatus(_activeBangumiId);
+            DetailWatchStatusCombo.Visibility = Visibility.Visible;
+            _isUpdatingWatchStatusUi = true;
+            try
+            {
+                foreach (ComboBoxItem item in DetailWatchStatusCombo.Items)
+                {
+                    if (string.Equals(item.Tag as string, currentStatus, StringComparison.Ordinal))
+                    {
+                        DetailWatchStatusCombo.SelectedItem = item;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _isUpdatingWatchStatusUi = false;
+            }
         }
         else
         {
-            DetailFavIconPath.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "TextBrush");
-            DetailFavText.Text = "收藏番剧";
+            DetailFavIconPath.SetResourceReference(System.Windows.Shapes.Path.FillProperty, "AccentTextBrush");
+            DetailFavText.Text = "追番";
+            DetailWatchStatusCombo.Visibility = Visibility.Collapsed;
         }
     }
 
     private void RefreshFavoritesCollection()
     {
         var total = _config.FavoriteBangumis.Count;
-        NavFavoritesLabel.Text = total > 0 ? $"收藏 ({total})" : "收藏";
-
         var query = (FavoritesFilterBox?.Text ?? "").Trim();
         if (FavoritesFilterPlaceholder != null)
         {
@@ -2065,13 +2461,23 @@ public partial class MainWindow : Window
                 : Visibility.Collapsed;
         }
 
-        var filtered = string.IsNullOrEmpty(query)
-            ? _config.FavoriteBangumis
-            : _config.FavoriteBangumis.Where(f => f.Title.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        IEnumerable<FavoriteBangumi> filtered = _config.FavoriteBangumis;
+        if (!string.Equals(_selectedFavCategory, "all", StringComparison.Ordinal))
+        {
+            filtered = filtered.Where(f => string.Equals(BangumiCard.NormalizeWatchStatus(f.WatchStatus), _selectedFavCategory, StringComparison.Ordinal));
+        }
+        if (!string.IsNullOrEmpty(query))
+        {
+            filtered = filtered.Where(f => f.Title.Contains(query, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var filteredList = _favSortByTitle
+            ? filtered.OrderBy(f => f.Title, StringComparer.CurrentCultureIgnoreCase).ToList()
+            : filtered.ToList();
 
         _favoriteCards.Clear();
         var needCovers = new List<BangumiCard>();
-        foreach (var fav in filtered)
+        foreach (var fav in filteredList)
         {
             var existingCover = _currentSeasonAllCards.FirstOrDefault(c => c.Id == fav.Id && c.CoverImage != null)?.CoverImage
                 ?? _bangumiCards.FirstOrDefault(c => c.Id == fav.Id && c.CoverImage != null)?.CoverImage
@@ -2090,7 +2496,8 @@ public partial class MainWindow : Window
                 SeasonLabel = fav.SeasonLabel,
                 CoverImage = existingCover,
                 IsCoverLoading = existingCover == null,
-                IsFavorite = true
+                IsFavorite = true,
+                WatchStatus = BangumiCard.NormalizeWatchStatus(fav.WatchStatus)
             };
             _favoriteCards.Add(card);
             if (card.CoverImage == null && !string.IsNullOrWhiteSpace(card.CoverUrl))
@@ -2101,23 +2508,23 @@ public partial class MainWindow : Window
 
         if (FavoritesCountText != null)
         {
-            FavoritesCountText.Text = string.IsNullOrEmpty(query)
-                ? $"共 {total} 部"
-                : $"筛选 {_favoriteCards.Count} / 共 {total} 部";
+            FavoritesCountText.Text = string.IsNullOrEmpty(query) && _selectedFavCategory == "all"
+                ? $"{total} 部"
+                : $"{_favoriteCards.Count} / {total} 部";
         }
 
         if (FavoritesEmptyPanel != null)
         {
             if (total == 0)
             {
-                FavoritesEmptyTitle.Text = "暂无收藏番剧";
-                FavoritesEmptyDesc.Text = "可在「推荐」海报页或搜索详情页点击右上角星标加入收藏";
+                FavoritesEmptyTitle.Text = "还没有收藏的番剧";
+                FavoritesEmptyDesc.Text = "可在「推荐」或搜索结果中点击右上角红心加入追番";
                 FavoritesEmptyPanel.Visibility = Visibility.Visible;
             }
             else if (_favoriteCards.Count == 0)
             {
-                FavoritesEmptyTitle.Text = "没有匹配筛选关键词的收藏番剧";
-                FavoritesEmptyDesc.Text = "请修改或清空筛选条件";
+                FavoritesEmptyTitle.Text = "当前分类或筛选条件下暂无番剧";
+                FavoritesEmptyDesc.Text = "可切换上方追番状态标签或清空筛选关键词";
                 FavoritesEmptyPanel.Visibility = Visibility.Visible;
             }
             else
@@ -2133,6 +2540,7 @@ public partial class MainWindow : Window
             _favoritesCoverCts = new CancellationTokenSource();
             _ = LoadBangumiCoversAsync(needCovers, _favoritesCoverCts.Token);
         }
+        RefreshSettingsDashboard();
     }
 
     private void ToggleFavorite(BangumiCard card)
@@ -2159,6 +2567,7 @@ public partial class MainWindow : Window
                 PageUrl = card.PageUrl,
                 UpdateText = card.UpdateText,
                 SeasonLabel = card.SeasonLabel,
+                WatchStatus = "watching",
                 AddedAtUtc = DateTime.UtcNow
             });
             added = true;
@@ -2168,7 +2577,7 @@ public partial class MainWindow : Window
         _config = _configService.Save(_config);
         SyncAllVisibleFavoriteStates();
         RefreshFavoritesCollection();
-        ShowToast(added ? $"已收藏「{card.Title}」" : $"已取消收藏「{card.Title}」");
+        ShowToast(added ? $"已加入追番「{card.Title}」" : $"已移出追番「{card.Title}」");
     }
 
     private void ToggleFavoriteBtn_Click(object sender, RoutedEventArgs e)
@@ -2192,15 +2601,70 @@ public partial class MainWindow : Window
         ToggleFavorite(card);
     }
 
+    private void DetailWatchStatusCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingWatchStatusUi || !IsLoaded || string.IsNullOrWhiteSpace(_activeBangumiId)) return;
+        if (DetailWatchStatusCombo.SelectedItem is not ComboBoxItem item || item.Tag is not string status) return;
+
+        var list = _config.FavoriteBangumis.Select(f => f.Clone()).ToList();
+        var fav = list.FirstOrDefault(f => string.Equals(f.Id, _activeBangumiId, StringComparison.Ordinal));
+        if (fav == null) return;
+
+        fav.WatchStatus = BangumiCard.NormalizeWatchStatus(status);
+        _config.FavoriteBangumis = list;
+        _config = _configService.Save(_config);
+        SyncAllVisibleFavoriteStates();
+        RefreshFavoritesCollection();
+        ShowToast($"已将追番状态更新为「{item.Content}」");
+    }
+
     private async void PosterCard_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.Tag is BangumiCard card && !string.IsNullOrWhiteSpace(card.Id))
         {
-            _bangumiOriginTab = _activeNavTab;
-            SwitchMainTab("search");
-            MainPageScroller.ScrollToHome();
+            _detailReturnView = _currentView;
             await LoadBangumiDetailAsync(card.Id, card);
         }
+    }
+
+    private void FavCategoryTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        if (sender is RadioButton rb && rb.Tag is string cat)
+        {
+            _selectedFavCategory = cat;
+            RefreshFavoritesCollection();
+        }
+    }
+
+    private void FavoritesSortBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _favSortByTitle = !_favSortByTitle;
+        FavoritesSortLabel.Text = _favSortByTitle ? "按名称排序" : "最近添加";
+        RefreshFavoritesCollection();
+    }
+
+    private void FavViewMode_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded || FavoritesCardsList == null || FavoritesListItems == null) return;
+        var isGrid = FavViewGridRadio.IsChecked == true;
+        FavoritesCardsList.Visibility = isGrid ? Visibility.Visible : Visibility.Collapsed;
+        FavoritesListItems.Visibility = isGrid ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void FavoritesRefreshCoversBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var needCovers = _favoriteCards.Where(c => !string.IsNullOrWhiteSpace(c.CoverUrl)).ToList();
+        if (needCovers.Count == 0)
+        {
+            ShowToast("暂无需要刷新的追番封面");
+            return;
+        }
+        _favoritesCoverCts?.Cancel();
+        _favoritesCoverCts?.Dispose();
+        _favoritesCoverCts = new CancellationTokenSource();
+        _ = LoadBangumiCoversAsync(needCovers, _favoritesCoverCts.Token);
+        ShowToast($"正在刷新 {needCovers.Count} 部追番封面...");
     }
 
     private void FavoritesFilterBox_TextChanged(object sender, TextChangedEventArgs e) => RefreshFavoritesCollection();

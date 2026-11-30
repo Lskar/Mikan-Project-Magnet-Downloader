@@ -14,6 +14,7 @@ public sealed class FavoriteBangumi
     public string PageUrl { get; set; } = "";
     public string UpdateText { get; set; } = "";
     public string SeasonLabel { get; set; } = "";
+    public string WatchStatus { get; set; } = "watching";
     public DateTime AddedAtUtc { get; set; } = DateTime.UtcNow;
 
     public FavoriteBangumi Clone() => new()
@@ -25,6 +26,7 @@ public sealed class FavoriteBangumi
         PageUrl = PageUrl,
         UpdateText = UpdateText,
         SeasonLabel = SeasonLabel,
+        WatchStatus = WatchStatus,
         AddedAtUtc = AddedAtUtc
     };
 }

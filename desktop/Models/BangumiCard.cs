@@ -10,6 +10,7 @@ public sealed class BangumiCard : INotifyPropertyChanged
     private bool _isCoverLoading = true;
     private bool _isActive;
     private bool _isFavorite;
+    private string _watchStatus = "watching";
 
     public string Id { get; set; } = "";
     public string Title { get; set; } = "";
@@ -31,6 +32,39 @@ public sealed class BangumiCard : INotifyPropertyChanged
             }
         }
     }
+
+    public string WatchStatus
+    {
+        get => _watchStatus;
+        set
+        {
+            var normalized = NormalizeWatchStatus(value);
+            if (!string.Equals(_watchStatus, normalized, System.StringComparison.Ordinal))
+            {
+                _watchStatus = normalized;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(WatchStatusLabel));
+            }
+        }
+    }
+
+    public string WatchStatusLabel => _watchStatus switch
+    {
+        "wish" => "想看",
+        "watched" => "看过",
+        "onhold" => "搁置",
+        "dropped" => "抛弃",
+        _ => "在看"
+    };
+
+    public static string NormalizeWatchStatus(string? status) => status?.Trim().ToLowerInvariant() switch
+    {
+        "wish" => "wish",
+        "watched" => "watched",
+        "onhold" => "onhold",
+        "dropped" => "dropped",
+        _ => "watching"
+    };
 
     public BitmapImage? CoverImage
     {
