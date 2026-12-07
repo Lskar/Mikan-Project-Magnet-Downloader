@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using MikanMagnetApp.Models;
 using MikanMagnetApp.Services;
@@ -13,6 +16,8 @@ namespace MikanMagnetApp;
 
 public partial class MainWindow
 {
+    private readonly Dictionary<Border, DispatcherTimer> _inlineFeedbackTimers = new();
+    private readonly Dictionary<Border, int> _inlineFeedbackTokens = new();
     private void RefreshSettingsDashboard()
     {
         if (SettingsFavCountText == null || SettingsQueueCountText == null) return;
@@ -46,6 +51,21 @@ public partial class MainWindow
         SettingsHistorySummaryText.Text = $"共 {_config.SearchHistory.Count} 条记录 · 点击清空";
         SettingsCacheSummaryText.Text = $"已缓存 {_seasonCache.Count} 个季度 · 点击清理";
 
+        if (SettingsBackupSummaryText != null)
+        {
+            SettingsBackupSummaryText.Text = $"追番 {_config.FavoriteBangumis.Count} 部 · 历史 {_config.SearchHistory.Count} 条 · 换机迁移";
+        }
+        if (SettingsBackupStatsText != null)
+        {
+            var themeText = string.Equals(_config.Theme, "Dark", StringComparison.OrdinalIgnoreCase) ? "深色主题" : "浅色主题";
+            SettingsBackupStatsText.Text =
+                $"追番收藏 {_config.FavoriteBangumis.Count} 部 · 搜索记录 {_config.SearchHistory.Count} 条 · {host} · {themeText} · PikPak 自动化设置";
+        }
+        if (SettingsBackupPathText != null)
+        {
+            SettingsBackupPathText.Text = $"当前配置文件：{_configService.ConfigPath}";
+        }
+
         if (SettingsQueueDetailStatusText != null)
         {
             SettingsQueueDetailStatusText.Text = $"当前下载队列共 {_downloadQueue.Count} 项（已勾选 {_downloadQueue.Count(q => q.IsChecked)} 项）";
@@ -58,25 +78,46 @@ public partial class MainWindow
         SettingsNetworkPanel.Visibility = panel == "network" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPikPakPanel.Visibility = panel == "pikpak" ? Visibility.Visible : Visibility.Collapsed;
         SettingsQueueLogPanel.Visibility = panel == "queue" ? Visibility.Visible : Visibility.Collapsed;
+        if (SettingsBackupPanel != null)
+        {
+            SettingsBackupPanel.Visibility = panel == "backup" ? Visibility.Visible : Visibility.Collapsed;
+        }
         SettingsPageScroller.ScrollToHome();
 
         if (panel == "network")
         {
             LoadNetworkFormFromConfig();
+            StopInlineFeedbackTimer(SettingsNetworkFeedbackBorder);
             SettingsNetworkFeedbackBorder.Visibility = Visibility.Collapsed;
         }
         else if (panel == "pikpak")
         {
             LoadPikPakFormFromConfig();
+            StopInlineFeedbackTimer(SettingsPikPakFeedbackBorder);
             SettingsPikPakFeedbackBorder.Visibility = Visibility.Collapsed;
         }
         else if (panel == "queue")
         {
             LoadQueueLogPreview();
         }
+        else if (panel == "backup")
+        {
+            RefreshSettingsDashboard();
+            if (SettingsBackupFeedbackBorder != null)
+            {
+                StopInlineFeedbackTimer(SettingsBackupFeedbackBorder);
+                SettingsBackupFeedbackBorder.Visibility = Visibility.Collapsed;
+            }
+        }
         else
         {
             RefreshSettingsDashboard();
+        }
+
+        if (panel != "home" && SettingsBentoFeedbackBorder != null)
+        {
+            StopInlineFeedbackTimer(SettingsBentoFeedbackBorder);
+            SettingsBentoFeedbackBorder.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -139,8 +180,25 @@ public partial class MainWindow
         SetProxyUrlBox.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void StopInlineFeedbackTimer(Border border)
+    {
+        if (border == null) return;
+        if (_inlineFeedbackTimers.TryGetValue(border, out var existing))
+        {
+            existing.Stop();
+            _inlineFeedbackTimers.Remove(border);
+        }
+        border.BeginAnimation(UIElement.OpacityProperty, null);
+        border.Opacity = 1.0;
+    }
+
     private void ShowInlineFeedback(Border border, TextBlock label, bool? ok, string msg)
     {
+        StopInlineFeedbackTimer(border);
+        var nextToken = _inlineFeedbackTokens.TryGetValue(border, out var prev) ? prev + 1 : 1;
+        _inlineFeedbackTokens[border] = nextToken;
+
+        border.Opacity = 1.0;
         border.Visibility = Visibility.Visible;
         label.Text = msg;
         if (ok == true)
@@ -161,6 +219,39 @@ public partial class MainWindow
             border.SetResourceReference(Border.BorderBrushProperty, "BorderBrushTheme");
             label.SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
         }
+
+        if (!ok.HasValue) return;
+
+        var timer = new DispatcherTimer
+        {
+            Interval = ok == true ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(6)
+        };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            _inlineFeedbackTimers.Remove(border);
+            if (!_inlineFeedbackTokens.TryGetValue(border, out var cur) || cur != nextToken)
+            {
+                return;
+            }
+
+            var fadeOut = new DoubleAnimation(1.0, 0.0, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            fadeOut.Completed += (_, _) =>
+            {
+                if (_inlineFeedbackTokens.TryGetValue(border, out var latest) && latest == nextToken)
+                {
+                    border.Visibility = Visibility.Collapsed;
+                    border.BeginAnimation(UIElement.OpacityProperty, null);
+                    border.Opacity = 1.0;
+                }
+            };
+            border.BeginAnimation(UIElement.OpacityProperty, fadeOut);
+        };
+        _inlineFeedbackTimers[border] = timer;
+        timer.Start();
     }
 
     private string CurrentInlineProxyMode()
@@ -189,6 +280,7 @@ public partial class MainWindow
     private void OpenSettingsNetworkBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsSubPanel("network");
     private void OpenSettingsPikPakBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsSubPanel("pikpak");
     private void OpenSettingsQueueLogBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsSubPanel("queue");
+    private void OpenSettingsBackupBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsSubPanel("backup");
     private void SettingsSubBackBtn_Click(object sender, RoutedEventArgs e) => OpenSettingsSubPanel("home");
 
     private void InlineMirrorPreset_Click(object sender, RoutedEventArgs e)
@@ -368,5 +460,132 @@ public partial class MainWindow
         _hasLoadedRecommendOnce = false;
         RefreshSettingsDashboard();
         ShowToast("已清理季度番组内存缓存");
+    }
+
+    private void ShowBackupActionFeedback(bool? ok, string message)
+    {
+        var onBackupSub = SettingsBackupPanel != null && SettingsBackupPanel.Visibility == Visibility.Visible;
+        var border = onBackupSub ? SettingsBackupFeedbackBorder : SettingsBentoFeedbackBorder;
+        var label = onBackupSub ? SettingsBackupFeedbackText : SettingsBentoFeedbackText;
+        if (border != null && label != null)
+        {
+            ShowInlineFeedback(border, label, ok, message);
+        }
+    }
+
+    private void ExportBackupBtn_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SaveFileDialog
+        {
+            Title = "导出蜜柑磁链助手数据备份",
+            Filter = "蜜柑磁链助手备份 (*.json)|*.json|所有文件 (*.*)|*.*",
+            DefaultExt = ".json",
+            AddExtension = true,
+            FileName = $"蜜柑磁链助手-备份-{DateTime.Now:yyyyMMdd-HHmm}.json"
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        try
+        {
+            CaptureWindowLayout();
+            var pkg = _configService.ExportBackup(dlg.FileName, _config);
+            var msg = $"数据备份已导出到：{dlg.FileName}（含 {pkg.Data.FavoriteBangumis.Count} 部追番、{pkg.Data.SearchHistory.Count} 条搜索记录及全部设置）";
+            ShowBackupActionFeedback(true, msg);
+            ShowToast("数据备份导出成功");
+        }
+        catch (Exception ex)
+        {
+            ShowBackupActionFeedback(false, $"导出数据失败：{ex.Message}");
+            ShowToast($"导出失败：{ex.Message}");
+        }
+    }
+
+    private void QuickRestoreBackupBtn_Click(object sender, RoutedEventArgs e) => RunRestoreBackupFlow(mergeOnly: false);
+
+    private void ImportBackupBtn_Click(object sender, RoutedEventArgs e) =>
+        RunRestoreBackupFlow(mergeOnly: RestoreModeMergeRadio?.IsChecked == true);
+
+    private void RunRestoreBackupFlow(bool mergeOnly)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "选择要恢复的备份文件",
+            Filter = "备份/配置文件 (*.json)|*.json|所有文件 (*.*)|*.*"
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        AppBackupPackage pkg;
+        try
+        {
+            pkg = ConfigService.ReadBackupFile(dlg.FileName);
+        }
+        catch (Exception ex)
+        {
+            ShowBackupActionFeedback(false, $"无法读取备份文件：{ex.Message}");
+            ShowToast($"读取备份失败：{ex.Message}");
+            return;
+        }
+
+        var localExportTime = pkg.ExportedAtUtc == default
+            ? "未知时间"
+            : pkg.ExportedAtUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        var modeDesc = mergeOnly
+            ? "仅合并追番与搜索记录（保留当前网络/主题/PikPak 设置）"
+            : "完整恢复（覆盖当前设置与追番/历史数据，并自动保存恢复前快照）";
+        var prompt =
+            $"确认从以下备份文件恢复数据？\n\n" +
+            $"文件：{Path.GetFileName(dlg.FileName)}\n" +
+            $"导出时间：{localExportTime}\n" +
+            $"包含内容：{pkg.Data.FavoriteBangumis.Count} 部追番收藏 · {pkg.Data.SearchHistory.Count} 条搜索记录\n" +
+            $"恢复方式：{modeDesc}";
+
+        if (MessageBox.Show(this, prompt, "确认恢复数据", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        try
+        {
+            CaptureWindowLayout();
+            var oldConfig = _config.Clone();
+            var res = _configService.RestoreFromBackup(pkg, _config, mergeOnly);
+            _config = res.RestoredConfig;
+
+            if (!mergeOnly)
+            {
+                ApplyCurrentTheme();
+                _mikanService.UpdateConfig(_config);
+                if (!string.Equals(oldConfig.BaseUrl, _config.BaseUrl, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(oldConfig.ProxyMode, _config.ProxyMode, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(oldConfig.ProxyUrl, _config.ProxyUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    _seasonCache.Clear();
+                    _hasLoadedRecommendOnce = false;
+                }
+            }
+
+            SyncAllVisibleFavoriteStates();
+            RefreshFavoritesCollection();
+            RenderHistoryList();
+            RefreshSettingsDashboard();
+
+            var summary = mergeOnly
+                ? $"已合并恢复：新增 {res.AppliedFavorites} 部追番、{res.AppliedHistory} 条搜索记录（现有设置已保留）。"
+                : $"已完整恢复 {res.AppliedFavorites} 部追番、{res.AppliedHistory} 条搜索记录及全部软件设置。";
+            if (res.PikPakPathAutoAdjusted)
+            {
+                summary += string.IsNullOrEmpty(_config.PikPakExePath)
+                    ? " 原备份中的 PikPak 路径在本机不存在，已切换为自动检测。"
+                    : $" 已自动适配本机 PikPak 路径：{_config.PikPakExePath}。";
+            }
+
+            ShowBackupActionFeedback(true, summary);
+            ShowToast(mergeOnly ? "已合并恢复追番与历史数据" : "数据与设置恢复成功");
+        }
+        catch (Exception ex)
+        {
+            ShowBackupActionFeedback(false, $"恢复数据失败：{ex.Message}");
+            ShowToast($"恢复失败：{ex.Message}");
+        }
     }
 }

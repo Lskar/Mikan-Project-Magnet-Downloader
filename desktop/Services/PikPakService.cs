@@ -34,6 +34,7 @@ public static class PikPakService
     private const uint WM_LBUTTONDBLCLK = 0x0203;
     private const uint WM_RBUTTONDOWN = 0x0204;
     private const uint WM_RBUTTONUP = 0x0205;
+    private const uint WM_MOUSEWHEEL = 0x020A;
     private const int MK_LBUTTON = 0x0001;
     private const int MK_RBUTTON = 0x0002;
     private const ushort VK_RETURN = 0x0D;
@@ -600,6 +601,24 @@ public static class PikPakService
         _ = PostMessage(target, WM_RBUTTONDOWN, (IntPtr)MK_RBUTTON, lp);
         Thread.Sleep(30);
         _ = PostMessage(target, WM_RBUTTONUP, IntPtr.Zero, lp);
+    }
+
+    private static void BackgroundScrollAtScreenPoint(IntPtr topHwnd, int screenX, int screenY, int wheelDelta)
+    {
+        var target = FindRenderWidgetHwnd(topHwnd);
+        var pt = new POINT { X = screenX, Y = screenY };
+        if (!ScreenToClient(target, ref pt))
+        {
+            target = topHwnd;
+            pt = new POINT { X = screenX, Y = screenY };
+            _ = ScreenToClient(target, ref pt);
+        }
+
+        _ = PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, MakeLParam(pt.X, pt.Y));
+        Thread.Sleep(20);
+        // WM_MOUSEWHEEL requires SCREEN coordinates in lParam and signed wheel delta in high word of wParam
+        var wParam = (IntPtr)unchecked((int)((uint)wheelDelta << 16));
+        _ = PostMessage(target, WM_MOUSEWHEEL, wParam, MakeLParam(screenX, screenY));
     }
 
     private static async Task BackgroundTypeTextAsync(IntPtr topHwnd, string text, CancellationToken ct)
@@ -2069,6 +2088,135 @@ public static class PikPakService
         return false;
     }
 
+    public static bool IsBatchCollectionTask(DownloadTaskItem? task)
+    {
+        if (task == null) return false;
+        var ep = (task.EpisodeDisplay ?? "").Trim();
+        if (ep.StartsWith("EP ", StringComparison.OrdinalIgnoreCase) &&
+            !ep.Contains('-', StringComparison.Ordinal) &&
+            !ep.Contains('~', StringComparison.Ordinal) &&
+            !ep.Contains('～', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(ep))
+        {
+            if (ep.Contains("合集", StringComparison.OrdinalIgnoreCase) ||
+                ep.Contains("全集", StringComparison.OrdinalIgnoreCase) ||
+                ep.Contains("Batch", StringComparison.OrdinalIgnoreCase) ||
+                ep.Contains("Complete", StringComparison.OrdinalIgnoreCase) ||
+                Regex.IsMatch(ep, @"\d{1,3}\s*[-~～]\s*\d{1,3}"))
+            {
+                return true;
+            }
+        }
+
+        var title = (task.Title ?? "").Trim();
+        if (string.IsNullOrEmpty(title)) return false;
+
+        return title.Contains("合集", StringComparison.OrdinalIgnoreCase) ||
+               title.Contains("全集", StringComparison.OrdinalIgnoreCase) ||
+               title.Contains("Batch", StringComparison.OrdinalIgnoreCase) ||
+               title.Contains("Complete", StringComparison.OrdinalIgnoreCase) ||
+               Regex.IsMatch(title, @"全\s*\d+\s*[话話集]") ||
+               Regex.IsMatch(title, @"(?:^|[\[\(（【\s_-])(?:EP)?\d{1,3}\s*[-~～]\s*(?:EP)?\d{1,3}(?:v\d)?(?:$|[\]\)）】\s_.-])", RegexOptions.IgnoreCase);
+    }
+
+    public static bool LooksLikeMediaOrSubtitleFileName(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        var s = label.Trim();
+        return Regex.IsMatch(
+            s,
+            @"\.(?:mkv|mp4|avi|mov|ts|flv|wmv|m4v|ass|srt|ssa|sub|idx|zip|rar|7z|nfo|txt|flac|mp3|mka)(?:\s*(?:\.\.\.|…))?$",
+            RegexOptions.IgnoreCase);
+    }
+
+    public static bool IsDownloadConfirmModalOpen(IReadOnlyCollection<string> visibleTexts)
+    {
+        if (visibleTexts == null || visibleTexts.Count == 0) return false;
+
+        var hasModalCue = false;
+        var hasCancel = false;
+        var hasConfirmAction = false;
+        var hasRename = false;
+        var hasDelete = false;
+
+        foreach (var raw in visibleTexts)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var text = raw.Trim();
+
+            if (text.Contains("查看详细信息", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (text.Contains("删除文件吗", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("永久删除", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("彻底删除", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("选择文件夹", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("添加链接", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("高速云下载", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (string.Equals(text, "重命名", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "Rename", StringComparison.OrdinalIgnoreCase))
+            {
+                hasRename = true;
+            }
+            if (string.Equals(text, "删除", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "Delete", StringComparison.OrdinalIgnoreCase))
+            {
+                hasDelete = true;
+            }
+
+            if (text.Contains("无需确认直接下载", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("不再提示", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("下载路径", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("选择下载路径", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("选择保存路径", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("保存路径", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("保存到", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("默认下载路径", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Don't ask again", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Download path", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Save path", StringComparison.OrdinalIgnoreCase) ||
+                text.Contains("Save to", StringComparison.OrdinalIgnoreCase))
+            {
+                hasModalCue = true;
+            }
+
+            if (string.Equals(text, "取消", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "Cancel", StringComparison.OrdinalIgnoreCase))
+            {
+                hasCancel = true;
+            }
+
+            if (string.Equals(text, "下载", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "开始下载", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "立即下载", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "确定", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "确认", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "Download", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "Confirm", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(text, "OK", StringComparison.OrdinalIgnoreCase))
+            {
+                hasConfirmAction = true;
+            }
+        }
+
+        if (!hasModalCue && hasRename && hasDelete)
+        {
+            return false;
+        }
+
+        return hasModalCue && hasCancel && hasConfirmAction;
+    }
+
     private static readonly string[] ContextMenuDownloadNames =
     {
         "下载到设备", "下载到本地", "本地下载", "高速下载", "下载", "Download to device", "Download"
@@ -2122,79 +2270,204 @@ public static class PikPakService
     private static readonly HashSet<string> DownloadQueueChromeLabels = new(StringComparer.OrdinalIgnoreCase)
     {
         "PC 上的下载", "Downloads", "下载中", "Downloading", "已完成", "Completed",
-        "全部开始", "全部暂停", "全部继续", "全部删除", "清空", "清空记录", "清除记录",
-        "打开文件夹", "打开下载目录", "设置", "最近保存", "全部文件", "回收站", "云下载", "Premium"
+        "全部开始", "全部暂停", "全部继续", "全部删除", "全部取消", "取消全部",
+        "清空", "清空记录", "清除记录", "清除已完成", "删除记录",
+        "打开文件夹", "打开下载目录", "打开文件位置", "打开所在文件夹",
+        "按时间", "按名称", "排序", "传输列表", "下载管理", "下载列表",
+        "设置", "最近保存", "全部文件", "回收站", "云下载", "Premium"
     };
+
+    private static bool IsDownloadQueueEmptyMarker(string text) =>
+        string.Equals(text, "暂无", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(text, "Empty", StringComparison.OrdinalIgnoreCase) ||
+        (text.StartsWith("暂无", StringComparison.Ordinal) && text.Length <= 16) ||
+        text.Contains("暂无下载中的任务", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无下载任务", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无任务", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无内容", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无记录", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无数据", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("暂无文件", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("没有下载任务", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("没有正在下载", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("No downloading", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("No downloads", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("No download tasks", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("No tasks", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Evaluates visible UI strings in PikPak's "PC 上的下载 -> 下载中" panel.
-    /// Returns State: "active" | "failed" | "paused" | "idle".
+    /// Returns State: "active" | "failed" | "paused" | "idle" | "wrong_view" | "uncertain".
+    /// Never assumes an unrecognized or crowded screen is idle.
     /// </summary>
     public static (string State, string Detail) EvaluateDeviceDownloadQueueState(IReadOnlyCollection<string> visibleTexts)
     {
         var hasActive = false;
         var hasFailed = false;
         var hasPaused = false;
+        var hasDownloadsHeader = false;
+        var hasExplicitZeroBadge = false;
+        var hasExplicitEmptyMarker = false;
+        var hasCompletedTabOnlyMarker = false;
+        var nonChromeCount = 0;
+        var fileOrSizeRowCount = 0;
 
-        foreach (var raw in visibleTexts)
+        if (visibleTexts != null)
         {
-            if (string.IsNullOrWhiteSpace(raw)) continue;
-            var text = raw.Trim();
-            if (DownloadQueueChromeLabels.Contains(text)) continue;
-            if (text.StartsWith("全部", StringComparison.Ordinal)) continue;
+            foreach (var raw in visibleTexts)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var text = raw.Trim();
 
-            // Badge like "下载中 (3)" or "Downloading (2)"
-            if (Regex.IsMatch(text, @"^(?:下载中|Downloading)\s*[\(（]\s*[1-9]\d*\s*[\)）]$", RegexOptions.IgnoreCase))
-            {
-                hasActive = true;
-                continue;
-            }
-            if (Regex.IsMatch(text, @"^(?:下载中|Downloading)\s*[\(（]\s*0\s*[\)）]$", RegexOptions.IgnoreCase))
-            {
-                continue;
-            }
+                if (string.Equals(text, "PC 上的下载", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Downloads", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "下载中", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Downloading", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "已完成", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Completed", StringComparison.OrdinalIgnoreCase) ||
+                    Regex.IsMatch(text, @"^(?:下载中|Downloading|已完成|Completed)\s*(?:[\(（]\s*\d+\s*[\)）]|\s+\d+)$", RegexOptions.IgnoreCase))
+                {
+                    hasDownloadsHeader = true;
+                }
 
-            if (Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)/s", RegexOptions.IgnoreCase) ||
-                Regex.IsMatch(text, @"\b\d+(?:\.\d+)?%") ||
-                text.Contains("正在下载", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("等待下载", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("排队中", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("准备下载", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("获取下载链接", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("校验中", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("连接中", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("Downloading", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("Queued", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("Waiting", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("剩余", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("remaining", StringComparison.OrdinalIgnoreCase))
-            {
-                hasActive = true;
-                continue;
-            }
+                if (text.Contains("清空记录", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("清除记录", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("清除已完成", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("打开所在文件夹", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("打开文件位置", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "下载完成", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "已下载", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Clear history", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Clear completed", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Open folder", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasCompletedTabOnlyMarker = true;
+                }
 
-            if (text.Contains("下载失败", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("Download failed", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(text, "失败", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(text, "Failed", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(text, "重试", StringComparison.OrdinalIgnoreCase))
-            {
-                hasFailed = true;
-                continue;
-            }
+                // Non-zero active badge like "下载中 (3)" / "Downloading (2)" / "下载中 12"
+                if (Regex.IsMatch(text, @"^(?:下载中|Downloading)\s*(?:[\(（]\s*[1-9]\d*\s*[\)）]|[1-9]\d*)$", RegexOptions.IgnoreCase))
+                {
+                    hasDownloadsHeader = true;
+                    hasActive = true;
+                    continue;
+                }
 
-            if (text.Contains("已暂停", StringComparison.OrdinalIgnoreCase) ||
-                text.Contains("暂停中", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(text, "暂停", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(text, "Paused", StringComparison.OrdinalIgnoreCase))
-            {
-                hasPaused = true;
+                if (Regex.IsMatch(text, @"^(?:下载中|Downloading)\s*(?:[\(（]\s*0\s*[\)）]|0)$", RegexOptions.IgnoreCase))
+                {
+                    hasDownloadsHeader = true;
+                    hasExplicitZeroBadge = true;
+                    continue;
+                }
+
+                if (Regex.IsMatch(text, @"^(?:已完成|Completed)\s*(?:[\(（]\s*\d+\s*[\)）]|\d+)$", RegexOptions.IgnoreCase))
+                {
+                    hasDownloadsHeader = true;
+                    continue;
+                }
+
+                if (IsDownloadQueueEmptyMarker(text))
+                {
+                    hasExplicitEmptyMarker = true;
+                    continue;
+                }
+
+                if (DownloadQueueChromeLabels.Contains(text)) continue;
+                if (text.StartsWith("全部", StringComparison.Ordinal)) continue;
+                if (text.StartsWith("最大并行", StringComparison.OrdinalIgnoreCase) ||
+                    text.StartsWith("Max concurrent", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)/s", RegexOptions.IgnoreCase) ||
+                    Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*%") ||
+                    Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)\s*/\s*\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)", RegexOptions.IgnoreCase) ||
+                    Regex.IsMatch(text, @"\b\d+\s*/\s*[1-9]\d*\b") ||
+                    text.Contains("高速下载中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("正在下载", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("等待下载", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("等待中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("排队中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("队列中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("准备下载", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("准备中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("获取下载链接", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("获取中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("解析中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("初始化", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("校验中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("连接中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("合并中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("加载中", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("创建任务", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Downloading", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Queued", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Waiting", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Pending", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Preparing", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Connecting", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Verifying", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Parsing", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("剩余", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("remaining", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasActive = true;
+                    nonChromeCount++;
+                    continue;
+                }
+
+                if (text.Contains("下载失败", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("下载出错", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("Download failed", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "失败", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Failed", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "重试", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Retry", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasFailed = true;
+                    nonChromeCount++;
+                    continue;
+                }
+
+                if (text.Contains("已暂停", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("暂停中", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "暂停", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(text, "Paused", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasPaused = true;
+                    nonChromeCount++;
+                    continue;
+                }
+
+                nonChromeCount++;
+                var isSizeOnly = Regex.IsMatch(text, @"^\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)$", RegexOptions.IgnoreCase);
+                var isLongFileLike = text.Length >= 15 &&
+                                     !text.Contains("暂无", StringComparison.OrdinalIgnoreCase) &&
+                                     !text.Contains("提示", StringComparison.OrdinalIgnoreCase);
+                if (LooksLikeMediaOrSubtitleFileName(text) || isSizeOnly || isLongFileLike)
+                {
+                    fileOrSizeRowCount++;
+                }
             }
         }
 
         if (hasActive) return ("active", "仍有任务正在下载或排队中");
         if (hasFailed) return ("failed", "检测到下载失败任务");
         if (hasPaused) return ("paused", "检测到已暂停的下载任务");
+        if (!hasDownloadsHeader) return ("wrong_view", "当前界面不在「PC 上的下载」页面");
+        if (hasCompletedTabOnlyMarker && (nonChromeCount > 0 || fileOrSizeRowCount > 0))
+        {
+            return ("wrong_view", "当前可能位于「已完成」标签页，需切回「下载中」");
+        }
+        if (fileOrSizeRowCount > 0) return ("active", $"「下载中」列表仍存在 {fileOrSizeRowCount} 项文件/任务");
+        if ((hasExplicitEmptyMarker || hasExplicitZeroBadge) && nonChromeCount == 0)
+        {
+            return ("idle", "下载中列表为空");
+        }
+
+        var totalCount = visibleTexts?.Count ?? 0;
+        if (nonChromeCount > 0 || totalCount > 18)
+        {
+            return ("uncertain", $"下载页面仍有 {nonChromeCount} 条未识别文本（共 {totalCount} 项），暂不判定为空");
+        }
+
         return ("idle", "下载中列表为空");
     }
 
@@ -2559,7 +2832,7 @@ public static class PikPakService
             if (recentBtn != null && InvokeOrClickElement(hwnd, recentBtn))
             {
                 KeepPikPakInBackground(hwnd, previousForeground);
-                await Task.Delay(450, ct).ConfigureAwait(false);
+                await Task.Delay(600, ct).ConfigureAwait(false);
             }
         }
 
@@ -2571,11 +2844,11 @@ public static class PikPakService
         if (allFilesBtn != null && InvokeOrClickElement(hwnd, allFilesBtn))
         {
             KeepPikPakInBackground(hwnd, previousForeground);
-            await Task.Delay(900, ct).ConfigureAwait(false);
+            await Task.Delay(950, ct).ConfigureAwait(false);
         }
 
         AutomationElement? folderEl = null;
-        for (var poll = 0; poll < 8 && folderEl == null; poll++)
+        for (var poll = 0; poll < 10 && folderEl == null; poll++)
         {
             ct.ThrowIfCancellationRequested();
             GetWindowRect(hwnd, out winRect);
@@ -2590,7 +2863,22 @@ public static class PikPakService
                            r.Top >= winRect.Top + 145 * scale;
                 });
 
-            if (folderEl == null && poll < 7)
+            if (folderEl == null && poll == 4)
+            {
+                var retryAllFiles = FindUiaElementByName(
+                    hwnd,
+                    new[] { "全部文件", "All Files" },
+                    (el, r) => r.Left < winRect.Left + 240 * scale);
+                if (retryAllFiles != null && InvokeOrClickElement(hwnd, retryAllFiles))
+                {
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                    LogDiag($"Re-clicked '全部文件' while waiting for folder '{folderName}'.");
+                    await Task.Delay(950, ct).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
+            if (folderEl == null && poll < 9)
             {
                 await Task.Delay(450, ct).ConfigureAwait(false);
             }
@@ -2604,9 +2892,109 @@ public static class PikPakService
             return true;
         }
 
+        // Check whether PikPak is already inside the target folder (breadcrumb visible in top header band)
+        GetWindowRect(hwnd, out winRect);
+        var breadcrumbEl = FindUiaElementByName(
+            hwnd,
+            new[] { folderName },
+            (el, r) =>
+            {
+                var nm = (el.Current.Name ?? "").Trim();
+                return string.Equals(nm, folderName, StringComparison.OrdinalIgnoreCase) &&
+                       r.Left >= winRect.Left + 180 * scale &&
+                       r.Top >= winRect.Top + 60 * scale &&
+                       r.Top < winRect.Top + 150 * scale;
+            });
+        if (breadcrumbEl != null)
+        {
+            LogDiag($"Already inside cloud folder '全部文件/{folderName}' (confirmed via header breadcrumb).");
+            return true;
+        }
+
         LogDiag($"Could not find cloud folder '{folderName}' under 全部文件; falling back to 最近保存.");
         await NavigateToRecentViewAsync(hwnd, forceRefresh, previousForeground, ct).ConfigureAwait(false);
         return false;
+    }
+
+    private static async Task<bool> TryConfirmDownloadModalAsync(
+        IntPtr hwnd,
+        double scale,
+        IntPtr previousForeground,
+        CancellationToken ct)
+    {
+        GetWindowRect(hwnd, out var winRect);
+        var texts = CollectVisibleContentTexts(hwnd, winRect, scale);
+        if (!IsDownloadConfirmModalOpen(texts))
+        {
+            return false;
+        }
+
+        string[] confirmNames =
+        {
+            "下载", "开始下载", "立即下载", "确定", "确认",
+            "Download", "Confirm", "OK"
+        };
+
+        var clicked = false;
+        var wins = FindAllVisiblePikPakWindows(20, 20)
+            .OrderBy(w => w == hwnd ? 1 : 0)
+            .ToList();
+
+        foreach (var win in wins)
+        {
+            var isMain = win == hwnd;
+            var btn = FindUiaElementByName(
+                win,
+                confirmNames,
+                (el, r) =>
+                {
+                    if (el.Current.ControlType != ControlType.Button) return false;
+                    var nm = (el.Current.Name ?? "").Trim();
+                    if (string.IsNullOrEmpty(nm)) return false;
+                    if (ExcludeButtonKeywords.Any(ex => nm.Contains(ex, StringComparison.OrdinalIgnoreCase)) ||
+                        nm.Contains("云下载", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    if (isMain && r.Left < winRect.Left + 180 * scale) return false;
+                    return confirmNames.Any(c => string.Equals(nm, c, StringComparison.OrdinalIgnoreCase));
+                });
+
+            if (btn != null && InvokeOrClickElement(win, btn))
+            {
+                KeepPikPakInBackground(hwnd, previousForeground);
+                LogDiag($"Clicked download confirmation UIA button '{btn.Current.Name}'.");
+                clicked = true;
+                break;
+            }
+        }
+
+        if (!clicked)
+        {
+            var blueBtn = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
+            if (blueBtn != null)
+            {
+                BackgroundClickScreenPoint(hwnd, blueBtn.Value.ScreenX, blueBtn.Value.ScreenY);
+                KeepPikPakInBackground(hwnd, previousForeground);
+                LogDiag($"Clicked download confirmation modal via blue button fallback at ({blueBtn.Value.ScreenX},{blueBtn.Value.ScreenY}).");
+                clicked = true;
+            }
+        }
+
+        if (!clicked) return false;
+
+        for (var wait = 0; wait < 4; wait++)
+        {
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            KeepPikPakInBackground(hwnd, previousForeground);
+            GetWindowRect(hwnd, out winRect);
+            if (!IsDownloadConfirmModalOpen(CollectVisibleContentTexts(hwnd, winRect, scale)))
+            {
+                return true;
+            }
+        }
+
+        return true;
     }
 
     private static async Task<List<(DownloadTaskItem Task, string MatchedLabel)>> LocateInMyPackAndDownloadAsync(
@@ -2617,7 +3005,8 @@ public static class PikPakService
         string? cloudFolderName,
         IntPtr previousForeground,
         Action<DownloadTaskItem, string, double, string> onTaskUpdate,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool beforeSnapshotInTargetFolder = false)
     {
         GetWindowRect(hwnd, out var winRect);
         var scale = GetDpiScale(hwnd);
@@ -2626,25 +3015,8 @@ public static class PikPakService
         var pending = new HashSet<DownloadTaskItem>(tasks);
         var clickedLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var triggeredItems = new List<(DownloadTaskItem Task, string MatchedLabel)>();
+        var batchTriggeredCounts = new Dictionary<DownloadTaskItem, int>();
         var sawConfirmDialog = false;
-
-        async Task DismissConfirmDialogButtonAsync((int ScreenX, int ScreenY, int RectWidth, int RectHeight) btn)
-        {
-            BackgroundClickScreenPoint(hwnd, btn.ScreenX, btn.ScreenY);
-            KeepPikPakInBackground(hwnd, previousForeground);
-            await Task.Delay(500, ct).ConfigureAwait(false);
-
-            var stillOpen = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
-            if (stillOpen != null &&
-                Math.Abs(stillOpen.Value.ScreenX - btn.ScreenX) <= 12 &&
-                Math.Abs(stillOpen.Value.ScreenY - btn.ScreenY) <= 12)
-            {
-                LogDiag("Confirmation dialog still visible; retrying background click.");
-                BackgroundClickScreenPoint(hwnd, stillOpen.Value.ScreenX, stillOpen.Value.ScreenY);
-                KeepPikPakInBackground(hwnd, previousForeground);
-                await Task.Delay(450, ct).ConfigureAwait(false);
-            }
-        }
 
         for (var round = 0; round < 6 && pending.Count > 0; round++)
         {
@@ -2662,86 +3034,83 @@ public static class PikPakService
 
             bool IsAlreadyClicked(int cx, int cy, string? label) =>
                 (!string.IsNullOrWhiteSpace(label) && clickedLabels.Contains(label.Trim())) ||
-                clickedCoordsThisRound.Any(p => Math.Abs(p.X - cx) <= 75 * scale && Math.Abs(p.Y - cy) <= 75 * scale);
+                clickedCoordsThisRound.Any(p => Math.Abs(p.X - cx) <= 24 * scale && Math.Abs(p.Y - cy) <= 24 * scale);
 
-            string? FindAdjacentTimestamp(Rect fileRect) =>
-                FindAdjacentTimestampName(fileRect, allTimestampEls, scale);
-
-            bool IsCardFreshForCurrentBatch(string name, Rect fileRect, bool allowSameNameIfTimestampFresh)
+            List<(int TargetX, int TargetY, string MatchedLabel, string TierTag)> FindCandidateCardsForTask(
+                DownloadTaskItem task,
+                bool isBatch,
+                List<(AutomationElement El, string Name, Rect Rect)> scanContentEls,
+                List<(AutomationElement El, string Name, Rect Rect)> scanAllTs,
+                List<(AutomationElement El, string Name, Rect Rect)> scanRecentTs,
+                DateTime scanNow)
             {
-                var adjTsName = FindAdjacentTimestamp(fileRect);
-                if (!string.IsNullOrEmpty(adjTsName))
+                var candidates = new List<(int TargetX, int TargetY, string MatchedLabel, string TierTag)>();
+                var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                bool CanAddCandidate(int x, int y, string label)
                 {
-                    if (!IsSavedAtOrAfter(adjTsName, submitStartTime, now))
-                    {
-                        return false;
-                    }
-                    if (!allowSameNameIfTimestampFresh && beforeRecentNames != null && beforeRecentNames.Contains(name))
-                    {
-                        return false;
-                    }
+                    var key = (label ?? "").Trim();
+                    if (string.IsNullOrWhiteSpace(key) || IsForbiddenDownloadLabel(key)) return false;
+                    if (IsAlreadyClicked(x, y, key) || seenKeys.Contains(key)) return false;
+                    if (candidates.Any(c => Math.Abs(c.TargetX - x) <= 24 * scale && Math.Abs(c.TargetY - y) <= 24 * scale)) return false;
                     return true;
                 }
 
-                if (beforeRecentNames != null && beforeRecentNames.Contains(name))
+                bool IsFresh(string name, Rect rect, bool allowSameName)
                 {
-                    return false;
+                    var adj = FindAdjacentTimestampName(rect, scanAllTs, scale);
+                    if (!string.IsNullOrEmpty(adj))
+                    {
+                        if (!IsSavedAtOrAfter(adj, submitStartTime, scanNow)) return false;
+                        if (!allowSameName && beforeRecentNames != null && beforeRecentNames.Contains(name)) return false;
+                        return true;
+                    }
+                    if (beforeRecentNames != null && beforeRecentNames.Contains(name)) return false;
+                    return true;
                 }
-                return true;
-            }
-
-            foreach (var task in pending.ToList())
-            {
-                ct.ThrowIfCancellationRequested();
-
-                int targetX = -1;
-                int targetY = -1;
-                string matchedLabel = "";
 
                 // Tier 1: Direct title/folder token match strictly filtered by submitStartTime + beforeRecentNames
-                var tier1 = contentEls.FirstOrDefault(c =>
+                foreach (var c in scanContentEls)
                 {
                     var x = (int)Math.Round(c.Rect.Left + c.Rect.Width / 2.0);
                     var y = (int)Math.Round(c.Rect.Top + c.Rect.Height / 2.0);
-                    return !IsAlreadyClicked(x, y, c.Name) &&
-                           MatchesPikPakItemName(c.Name, task) &&
-                           IsCardFreshForCurrentBatch(c.Name, c.Rect, allowSameNameIfTimestampFresh: true);
-                });
-                if (tier1.El != null)
-                {
-                    targetX = (int)Math.Round(tier1.Rect.Left + tier1.Rect.Width / 2.0);
-                    targetY = (int)Math.Round(tier1.Rect.Top + tier1.Rect.Height / 2.0);
-                    matchedLabel = tier1.Name;
-                    LogDiag($"Tier-1 fresh match: '{matchedLabel}' at ({targetX},{targetY})");
-                }
-
-                // Tier 2: Newly appeared file compared to beforeRecentNames snapshot taken on 最近保存, plus freshness check
-                if (targetX < 0 && beforeRecentNames != null && beforeRecentNames.Count > 0)
-                {
-                    var tier2 = contentEls.FirstOrDefault(c =>
+                    if (MatchesPikPakItemName(c.Name, task) &&
+                        IsFresh(c.Name, c.Rect, allowSameName: true) &&
+                        CanAddCandidate(x, y, c.Name))
                     {
-                        if (beforeRecentNames.Contains(c.Name)) return false;
-                        var x = (int)Math.Round(c.Rect.Left + c.Rect.Width / 2.0);
-                        var y = (int)Math.Round(c.Rect.Top + c.Rect.Height / 2.0);
-                        return !IsAlreadyClicked(x, y, c.Name) &&
-                               IsCardFreshForCurrentBatch(c.Name, c.Rect, allowSameNameIfTimestampFresh: false);
-                    });
-                    if (tier2.El != null)
-                    {
-                        targetX = (int)Math.Round(tier2.Rect.Left + tier2.Rect.Width / 2.0);
-                        targetY = (int)Math.Round(tier2.Rect.Top + tier2.Rect.Height / 2.0);
-                        matchedLabel = tier2.Name;
-                        LogDiag($"Tier-2 fresh new-item match: '{matchedLabel}' at ({targetX},{targetY})");
+                        seenKeys.Add(c.Name.Trim());
+                        candidates.Add((x, y, c.Name, "Tier-1"));
+                        if (!isBatch) break;
                     }
                 }
 
-                // Tier 3: Strictly post-submit timestamp element -> pick valid file title directly above it
-                if (targetX < 0 && recentTimestampEls.Count > 0)
+                // Tier 2: Newly appeared items compared to beforeRecentNames snapshot (works even when target folder started empty!)
+                var canUseBeforeSnapshot = beforeRecentNames != null &&
+                                           (beforeRecentNames.Count > 0 || (inTargetFolder && beforeSnapshotInTargetFolder));
+                if ((isBatch || candidates.Count == 0) && canUseBeforeSnapshot)
                 {
-                    foreach (var ts in recentTimestampEls)
+                    foreach (var c in scanContentEls)
+                    {
+                        if (beforeRecentNames!.Contains(c.Name)) continue;
+                        if (tasks.Count > 1 && !MatchesPikPakItemName(c.Name, task) && candidates.Count > 0) continue;
+                        var x = (int)Math.Round(c.Rect.Left + c.Rect.Width / 2.0);
+                        var y = (int)Math.Round(c.Rect.Top + c.Rect.Height / 2.0);
+                        if (IsFresh(c.Name, c.Rect, allowSameName: false) && CanAddCandidate(x, y, c.Name))
+                        {
+                            seenKeys.Add(c.Name.Trim());
+                            candidates.Add((x, y, c.Name, "Tier-2"));
+                            if (!isBatch) break;
+                        }
+                    }
+                }
+
+                // Tier 3: Strictly post-submit timestamp element -> pick valid file/folder title directly above it
+                if ((isBatch || candidates.Count == 0) && scanRecentTs.Count > 0)
+                {
+                    foreach (var ts in scanRecentTs)
                     {
                         var tsCenterX = ts.Rect.Left + ts.Rect.Width / 2.0;
-                        var fileEl = contentEls
+                        var fileEl = scanContentEls
                             .Where(f =>
                             {
                                 var dy = ts.Rect.Top - f.Rect.Bottom;
@@ -2755,38 +3124,40 @@ public static class PikPakService
                                 }
                                 var fx = (int)Math.Round(f.Rect.Left + f.Rect.Width / 2.0);
                                 var fy = (int)Math.Round(f.Rect.Top + f.Rect.Height / 2.0);
-                                return !IsAlreadyClicked(fx, fy, f.Name);
+                                return CanAddCandidate(fx, fy, f.Name);
                             })
                             .OrderBy(f => Math.Abs((f.Rect.Left + f.Rect.Width / 2.0) - tsCenterX) + Math.Max(0, ts.Rect.Top - f.Rect.Bottom))
                             .FirstOrDefault();
 
                         if (fileEl.El != null)
                         {
-                            targetX = (int)Math.Round(fileEl.Rect.Left + fileEl.Rect.Width / 2.0);
-                            targetY = (int)Math.Round(fileEl.Rect.Top + fileEl.Rect.Height / 2.0);
-                            matchedLabel = fileEl.Name;
-                            LogDiag($"Tier-3 fresh timestamp '{ts.Name}' -> file '{matchedLabel}' at ({targetX},{targetY})");
-                            break;
+                            var fx = (int)Math.Round(fileEl.Rect.Left + fileEl.Rect.Width / 2.0);
+                            var fy = (int)Math.Round(fileEl.Rect.Top + fileEl.Rect.Height / 2.0);
+                            if (CanAddCandidate(fx, fy, fileEl.Name))
+                            {
+                                seenKeys.Add(fileEl.Name.Trim());
+                                candidates.Add((fx, fy, fileEl.Name, $"Tier-3 ({ts.Name})"));
+                                if (!isBatch) break;
+                            }
                         }
                     }
                 }
 
-                if (targetX < 0) continue;
+                return candidates;
+            }
 
-                // Safety guard: never right-click forbidden labels (e.g. My Pack / toolbars)
+            async Task<bool> TriggerContextDownloadAsync(int targetX, int targetY, string matchedLabel)
+            {
                 if (string.IsNullOrWhiteSpace(matchedLabel) || IsForbiddenDownloadLabel(matchedLabel))
                 {
                     LogDiag($"Blocked forbidden target '{matchedLabel}' at ({targetX},{targetY}).");
-                    continue;
+                    return false;
                 }
 
-                // Dismiss any late-rendering confirmation dialog from the previous item before right-clicking this item
-                var lingeringConfirm = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
-                if (lingeringConfirm != null)
+                // Guarded modal cleanup: only click if a real download confirmation modal is actually open
+                if (await TryConfirmDownloadModalAsync(hwnd, scale, previousForeground, ct).ConfigureAwait(false))
                 {
                     sawConfirmDialog = true;
-                    LogDiag("Dismissed lingering confirmation dialog before next item.");
-                    await DismissConfirmDialogButtonAsync(lingeringConfirm.Value).ConfigureAwait(false);
                 }
 
                 EnsureWindowReadyInBackground(hwnd, previousForeground);
@@ -2794,7 +3165,8 @@ public static class PikPakService
                 KeepPikPakInBackground(hwnd, previousForeground);
                 await Task.Delay(600, ct).ConfigureAwait(false);
 
-                var dlMenu = FindContextMenuDownloadElement(hwnd, winRect, scale, targetX, targetY);
+                GetWindowRect(hwnd, out var curRect);
+                var dlMenu = FindContextMenuDownloadElement(hwnd, curRect, scale, targetX, targetY);
                 if (dlMenu == null)
                 {
                     // Retry right-click once in case the first click only dismissed an existing popup or focused the card
@@ -2802,7 +3174,8 @@ public static class PikPakService
                     BackgroundRightClickScreenPoint(hwnd, targetX, targetY);
                     KeepPikPakInBackground(hwnd, previousForeground);
                     await Task.Delay(550, ct).ConfigureAwait(false);
-                    dlMenu = FindContextMenuDownloadElement(hwnd, winRect, scale, targetX, targetY);
+                    GetWindowRect(hwnd, out curRect);
+                    dlMenu = FindContextMenuDownloadElement(hwnd, curRect, scale, targetX, targetY);
                 }
 
                 if (dlMenu != null && InvokeOrClickElement(dlMenu.Value.WindowHwnd, dlMenu.Value.Element))
@@ -2810,27 +3183,139 @@ public static class PikPakService
                     KeepPikPakInBackground(hwnd, previousForeground);
                     clickedCoordsThisRound.Add((targetX, targetY));
                     clickedLabels.Add(matchedLabel.Trim());
-                    pending.Remove(task);
-                    triggeredItems.Add((task, matchedLabel.Trim()));
-                    onTaskUpdate(task, "已触发下载到设备", 100, $"已在最近保存定位「{matchedLabel}」并后台点击下载");
 
-                    var maxConfirmPolls = sawConfirmDialog ? 4 : 2;
+                    var maxConfirmPolls = sawConfirmDialog ? 7 : 5;
                     for (var cPoll = 0; cPoll < maxConfirmPolls; cPoll++)
                     {
-                        await Task.Delay(450, ct).ConfigureAwait(false);
-                        var confirmDlgBtn = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
-                        if (confirmDlgBtn != null)
+                        await Task.Delay(400, ct).ConfigureAwait(false);
+                        if (await TryConfirmDownloadModalAsync(hwnd, scale, previousForeground, ct).ConfigureAwait(false))
                         {
                             sawConfirmDialog = true;
-                            LogDiag("Detected blue confirmation button after download click; clicking in background.");
-                            await DismissConfirmDialogButtonAsync(confirmDlgBtn.Value).ConfigureAwait(false);
                             break;
                         }
                     }
+
+                    return true;
                 }
-                else
+
+                LogDiag($"Right-clicked '{matchedLabel}' at ({targetX},{targetY}) in background, but no context download item found.");
+                return false;
+            }
+
+            foreach (var task in pending.ToList())
+            {
+                ct.ThrowIfCancellationRequested();
+                var isBatch = IsBatchCollectionTask(task);
+
+                if (!isBatch)
                 {
-                    LogDiag($"Right-clicked '{matchedLabel}' at ({targetX},{targetY}) in background, but no context download item found.");
+                    var singleCandidates = FindCandidateCardsForTask(task, false, contentEls, allTimestampEls, recentTimestampEls, now);
+                    if (singleCandidates.Count == 0) continue;
+
+                    var hit = singleCandidates[0];
+                    LogDiag($"{hit.TierTag} fresh match: '{hit.MatchedLabel}' at ({hit.TargetX},{hit.TargetY})");
+                    if (await TriggerContextDownloadAsync(hit.TargetX, hit.TargetY, hit.MatchedLabel).ConfigureAwait(false))
+                    {
+                        pending.Remove(task);
+                        triggeredItems.Add((task, hit.MatchedLabel.Trim()));
+                        onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位「{hit.MatchedLabel}」并后台点击下载");
+                    }
+                    continue;
+                }
+
+                // Batch/collection handling: prefer clicking the wrapper folder once if present; otherwise download all loose episode files
+                var scanEls = contentEls;
+                var scanAll = allTimestampEls;
+                var scanRecent = recentTimestampEls;
+                var scanTime = now;
+                var clickedFolderThisTask = false;
+                var batchClicksThisRound = 0;
+
+                for (var scrollPass = 0; scrollPass < 6; scrollPass++)
+                {
+                    var batchCandidates = FindCandidateCardsForTask(task, true, scanEls, scanAll, scanRecent, scanTime);
+                    if (batchCandidates.Count == 0) break;
+
+                    // Folder-first: when saving a collection creates a wrapper folder, 1 click on the folder downloads the whole collection
+                    var folderCandidates = batchCandidates
+                        .Where(c => !LooksLikeMediaOrSubtitleFileName(c.MatchedLabel))
+                        .OrderByDescending(c => MatchesPikPakItemName(c.MatchedLabel, task) ? 1 : 0)
+                        .ThenByDescending(c => Regex.IsMatch(c.MatchedLabel, @"\d{1,3}\s*[-~～]\s*\d{1,3}|合集|全集", RegexOptions.IgnoreCase) ? 1 : 0)
+                        .ToList();
+
+                    if (folderCandidates.Count > 0 && batchTriggeredCounts.GetValueOrDefault(task, 0) == 0)
+                    {
+                        var folderHit = folderCandidates[0];
+                        LogDiag($"Batch folder-first {folderHit.TierTag} match: '{folderHit.MatchedLabel}' at ({folderHit.TargetX},{folderHit.TargetY})");
+                        if (await TriggerContextDownloadAsync(folderHit.TargetX, folderHit.TargetY, folderHit.MatchedLabel).ConfigureAwait(false))
+                        {
+                            batchTriggeredCounts[task] = 1;
+                            triggeredItems.Add((task, folderHit.MatchedLabel.Trim()));
+                            clickedFolderThisTask = true;
+                            batchClicksThisRound++;
+                            pending.Remove(task);
+                            onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位合集文件夹「{folderHit.MatchedLabel}」并后台点击下载");
+                        }
+                        break;
+                    }
+
+                    var passClicks = 0;
+                    foreach (var hit in batchCandidates)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (triggeredItems.Count(t => t.Task == task) >= 60) break;
+
+                        LogDiag($"Batch loose-file {hit.TierTag} match: '{hit.MatchedLabel}' at ({hit.TargetX},{hit.TargetY})");
+                        if (await TriggerContextDownloadAsync(hit.TargetX, hit.TargetY, hit.MatchedLabel).ConfigureAwait(false))
+                        {
+                            passClicks++;
+                            batchClicksThisRound++;
+                            var cnt = batchTriggeredCounts.GetValueOrDefault(task, 0) + 1;
+                            batchTriggeredCounts[task] = cnt;
+                            triggeredItems.Add((task, hit.MatchedLabel.Trim()));
+                            onTaskUpdate(task, $"已触发合集下载 ({cnt} 项)", 95, $"已在「{viewLabel}」依次触发「{hit.MatchedLabel}」");
+                        }
+                    }
+
+                    if (passClicks == 0 || triggeredItems.Count(t => t.Task == task) >= 60) break;
+
+                    // Scroll content area down to reveal any remaining loose episode files of the collection
+                    GetWindowRect(hwnd, out winRect);
+                    var scrollX = (int)Math.Round(winRect.Left + Math.Max(320 * scale, (winRect.Right - winRect.Left) * 0.55));
+                    var scrollY = (int)Math.Round(winRect.Top + Math.Max(260 * scale, (winRect.Bottom - winRect.Top) * 0.55));
+                    BackgroundScrollAtScreenPoint(hwnd, scrollX, scrollY, -420);
+                    await Task.Delay(120, ct).ConfigureAwait(false);
+                    BackgroundScrollAtScreenPoint(hwnd, scrollX, scrollY, -420);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                    await Task.Delay(450, ct).ConfigureAwait(false);
+
+                    scanTime = DateTime.Now;
+                    (scanEls, scanAll, scanRecent) = ScanRecentViewElements(
+                        hwnd, winRect, scale, submitStartTime, scanTime, excludeFolderName: normalizedFolder);
+                }
+
+                if (!clickedFolderThisTask && batchClicksThisRound > 0)
+                {
+                    var totalForBatch = batchTriggeredCounts.GetValueOrDefault(task, 0);
+                    if (totalForBatch == 1)
+                    {
+                        await Task.Delay(1200, ct).ConfigureAwait(false);
+                        GetWindowRect(hwnd, out winRect);
+                        var checkTime = DateTime.Now;
+                        var (checkEls, checkAllTs, checkRecentTs) = ScanRecentViewElements(
+                            hwnd, winRect, scale, submitStartTime, checkTime, excludeFolderName: normalizedFolder);
+                        var more = FindCandidateCardsForTask(task, true, checkEls, checkAllTs, checkRecentTs, checkTime);
+                        if (more.Count == 0)
+                        {
+                            pending.Remove(task);
+                            onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」触发合集下载（1 项）");
+                        }
+                    }
+                    else if (totalForBatch >= 2)
+                    {
+                        pending.Remove(task);
+                        onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」触发合集全部 {totalForBatch} 个文件下载");
+                    }
                 }
             }
 
@@ -2842,7 +3327,15 @@ public static class PikPakService
 
         foreach (var task in pending)
         {
-            onTaskUpdate(task, "已存云端", 75, "云盘已提交，请在 最近保存 中查看并右键下载到设备");
+            var triggeredForTask = batchTriggeredCounts.GetValueOrDefault(task, 0);
+            if (triggeredForTask > 0)
+            {
+                onTaskUpdate(task, "已触发下载到设备", 100, $"已触发 {triggeredForTask} 项合集文件下载到设备");
+            }
+            else
+            {
+                onTaskUpdate(task, "已存云端", 75, "云盘已提交，请在 最近保存 中查看并右键下载到设备");
+            }
         }
 
         return triggeredItems;
@@ -3031,43 +3524,55 @@ public static class PikPakService
         Action<string> onGlobalStatus,
         CancellationToken ct)
     {
-        EnsureWindowReadyInBackground(hwnd, previousForeground);
-        GetWindowRect(hwnd, out var winRect);
-        var scale = GetDpiScale(hwnd);
+        async Task<bool> NavigateToDownloadingTabAsync()
+        {
+            EnsureWindowReadyInBackground(hwnd, previousForeground);
+            GetWindowRect(hwnd, out var rect);
+            var sc = GetDpiScale(hwnd);
 
-        var downloadsNavBtn = FindUiaElementByName(
-            hwnd,
-            new[] { "PC 上的下载", "Downloads" },
-            (el, r) => r.Left < winRect.Left + 195 * scale && r.Top >= winRect.Top + 70 * scale);
+            var downloadsNavBtn = FindUiaElementByName(
+                hwnd,
+                new[] { "PC 上的下载", "Downloads" },
+                (el, r) => r.Left < rect.Left + 195 * sc && r.Top >= rect.Top + 70 * sc);
 
-        if (downloadsNavBtn == null || !InvokeOrClickElement(hwnd, downloadsNavBtn))
+            if (downloadsNavBtn == null || !InvokeOrClickElement(hwnd, downloadsNavBtn))
+            {
+                return false;
+            }
+
+            KeepPikPakInBackground(hwnd, previousForeground);
+            await Task.Delay(600, ct).ConfigureAwait(false);
+
+            GetWindowRect(hwnd, out rect);
+            var downloadingTab = FindUiaElementByName(
+                hwnd,
+                new[] { "下载中", "Downloading" },
+                (el, r) => r.Left >= rect.Left + 160 * sc && r.Top >= rect.Top + 60 * sc && r.Top <= rect.Top + 215 * sc);
+
+            if (downloadingTab != null && InvokeOrClickElement(hwnd, downloadingTab))
+            {
+                KeepPikPakInBackground(hwnd, previousForeground);
+                await Task.Delay(500, ct).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+
+        if (!await NavigateToDownloadingTabAsync().ConfigureAwait(false))
         {
             LogDiag("Cleanup aborted: failed to locate 'PC 上的下载' navigation item.");
             return (false, "未能在 PikPak 左侧导航找到「PC 上的下载」，已跳过网盘清理");
         }
 
-        KeepPikPakInBackground(hwnd, previousForeground);
-        await Task.Delay(1000, ct).ConfigureAwait(false);
-
-        GetWindowRect(hwnd, out winRect);
-        var downloadingTab = FindUiaElementByName(
-            hwnd,
-            new[] { "下载中", "Downloading" },
-            (el, r) => r.Left >= winRect.Left + 160 * scale && r.Top >= winRect.Top + 60 * scale && r.Top <= winRect.Top + 215 * scale);
-
-        if (downloadingTab != null && InvokeOrClickElement(hwnd, downloadingTab))
-        {
-            KeepPikPakInBackground(hwnd, previousForeground);
-            await Task.Delay(600, ct).ConfigureAwait(false);
-        }
-
         // Let newly triggered transfers appear in "下载中" before starting idle checks
-        await Task.Delay(3000, ct).ConfigureAwait(false);
+        await Task.Delay(1500, ct).ConfigureAwait(false);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var maxWait = TimeSpan.FromHours(2);
+        var sawActive = false;
         var consecutiveIdle = 0;
         var failedOrPausedStreak = 0;
+        var wrongOrUncertainStreak = 0;
         var lastLoggedState = "";
         var pollIndex = 0;
 
@@ -3075,33 +3580,77 @@ public static class PikPakService
         {
             ct.ThrowIfCancellationRequested();
             KeepPikPakInBackground(hwnd, previousForeground);
-            GetWindowRect(hwnd, out winRect);
+            GetWindowRect(hwnd, out var winRect);
+            var scale = GetDpiScale(hwnd);
 
             var visibleTexts = CollectVisibleContentTexts(hwnd, winRect, scale);
             var (state, detail) = EvaluateDeviceDownloadQueueState(visibleTexts);
             if (state != lastLoggedState || pollIndex % 10 == 0)
             {
-                LogDiag($"Download queue poll #{pollIndex + 1} at {sw.Elapsed.TotalSeconds:F0}s: state={state} ({detail}), texts={visibleTexts.Count}");
+                var sample = string.Join(" | ", visibleTexts
+                    .Select(t => (t ?? "").Trim())
+                    .Where(t => !string.IsNullOrEmpty(t) && !DownloadQueueChromeLabels.Contains(t))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(8));
+                LogDiag($"Download queue poll #{pollIndex + 1} at {sw.Elapsed.TotalSeconds:F0}s: state={state} ({detail}), texts={visibleTexts.Count}, sample=[{sample}]");
                 lastLoggedState = state;
             }
             pollIndex++;
 
             onGlobalStatus($"正在等待 PikPak 下载到本地完成（{detail}，已等待 {(int)sw.Elapsed.TotalSeconds} 秒）...");
 
-            if (state == "idle")
+            if (state == "active")
+            {
+                sawActive = true;
+                consecutiveIdle = 0;
+                failedOrPausedStreak = 0;
+                wrongOrUncertainStreak = 0;
+            }
+            else if (state == "idle")
             {
                 consecutiveIdle++;
                 failedOrPausedStreak = 0;
-                if (consecutiveIdle >= 2)
+                wrongOrUncertainStreak = 0;
+
+                if (consecutiveIdle == 2)
                 {
-                    LogDiag($"Device download queue confirmed idle after {sw.Elapsed.TotalSeconds:F1}s.");
+                    var tabEl = FindUiaElementByName(
+                        hwnd,
+                        new[] { "下载中", "Downloading" },
+                        (el, r) => r.Left >= winRect.Left + 160 * scale && r.Top >= winRect.Top + 60 * scale && r.Top <= winRect.Top + 215 * scale);
+                    if (tabEl != null && InvokeOrClickElement(hwnd, tabEl))
+                    {
+                        KeepPikPakInBackground(hwnd, previousForeground);
+                        await Task.Delay(500, ct).ConfigureAwait(false);
+                    }
+                }
+
+                if (sawActive && consecutiveIdle >= 3)
+                {
+                    LogDiag($"Device download queue confirmed idle after {sw.Elapsed.TotalSeconds:F1}s (sawActive=True).");
                     return (true, "全部设备下载已完成");
                 }
+
+                if (!sawActive && sw.Elapsed.TotalSeconds >= 20 && consecutiveIdle >= 5)
+                {
+                    LogDiag($"Cleanup aborted: never observed active download in 下载中 after {sw.Elapsed.TotalSeconds:F1}s.");
+                    return (false, "未在「下载中」检测到进行中的下载任务，已跳过自动清理以免误删");
+                }
             }
-            else if (state == "active")
+            else if (state is "wrong_view" or "uncertain")
             {
                 consecutiveIdle = 0;
-                failedOrPausedStreak = 0;
+                wrongOrUncertainStreak++;
+                if (wrongOrUncertainStreak % 2 == 1)
+                {
+                    await NavigateToDownloadingTabAsync().ConfigureAwait(false);
+                }
+
+                if (wrongOrUncertainStreak >= 8)
+                {
+                    LogDiag($"Cleanup aborted due to persistent queue state '{state}': {detail}");
+                    return (false, $"{detail}，已跳过自动清理以免误删");
+                }
             }
             else
             {
@@ -3147,7 +3696,7 @@ public static class PikPakService
             return string.IsNullOrEmpty(adjTs) || IsSavedAtOrAfter(adjTs, submitStartTime, now);
         }
 
-        for (var round = 0; round < 4 && pending.Count > 0; round++)
+        for (var round = 0; round < 6 && pending.Count > 0; round++)
         {
             ct.ThrowIfCancellationRequested();
             var inFolder = await NavigateToCloudFolderViewAsync(hwnd, normalizedFolder, forceRefresh: true, previousForeground, ct).ConfigureAwait(false);
@@ -3396,11 +3945,12 @@ public static class PikPakService
 
             var cloudFolder = NormalizeCloudFolderName(cfg.PikPakCloudFolderName);
             HashSet<string>? beforeRecentNames = null;
+            var beforeSnapshotInTargetFolder = false;
             if (cfg.PikPakAutoDownloadToDevice && await TryEnableChromiumUiaAsync(hwnd, ct).ConfigureAwait(false))
             {
-                var inFolder = await NavigateToCloudFolderViewAsync(hwnd, cloudFolder, forceRefresh: false, previousForeground, ct).ConfigureAwait(false);
+                beforeSnapshotInTargetFolder = await NavigateToCloudFolderViewAsync(hwnd, cloudFolder, forceRefresh: false, previousForeground, ct).ConfigureAwait(false);
                 beforeRecentNames = CaptureContentItemNames(hwnd);
-                LogDiag($"Captured {beforeRecentNames.Count} pre-existing {(inFolder ? cloudFolder : "最近保存")} labels.");
+                LogDiag($"Captured {beforeRecentNames.Count} pre-existing {(beforeSnapshotInTargetFolder ? cloudFolder : "最近保存")} labels.");
             }
 
             var submitStartTime = DateTime.Now;
@@ -3445,7 +3995,7 @@ public static class PikPakService
 
             var folderDesc = !string.IsNullOrEmpty(cloudFolder) ? $"文件夹「{cloudFolder}」" : "最近保存";
             onGlobalStatus($"正在后台从{folderDesc}触发下载...");
-            var triggeredItems = await LocateInMyPackAndDownloadAsync(hwnd, tasks, beforeRecentNames, submitStartTime, cloudFolder, previousForeground, onTaskUpdate, ct).ConfigureAwait(false);
+            var triggeredItems = await LocateInMyPackAndDownloadAsync(hwnd, tasks, beforeRecentNames, submitStartTime, cloudFolder, previousForeground, onTaskUpdate, ct, beforeSnapshotInTargetFolder).ConfigureAwait(false);
             var deviceCount = triggeredItems.Count;
             if (cfg.PikPakCleanupCloudAfterDownload && deviceCount > 0)
             {

@@ -13,6 +13,7 @@
 - [配置与数据存储说明](#配置与数据存储说明)
 - [项目结构](#项目结构)
 - [从源码构建、测试与打包](#从源码构建测试与打包)
+- [更新日志 (v2.1.0)](#更新日志-v210)
 - [更新日志 (v2.0.0)](#更新日志-v200)
 
 ---
@@ -21,9 +22,9 @@
 
 前往本仓库的 [Releases 页面](https://github.com/Lskar/Mikan-Project-Magnet-Downloader/releases) 下载对应版本：
 
-1. **标准安装版（推荐）**：`蜜柑磁链助手-Setup-2.0.0.exe`
+1. **标准安装版（推荐）**：`蜜柑磁链助手-Setup-2.1.0.exe`
    - 基于 Inno Setup 6 构建的 Windows x64 安装包（自包含 `.NET 8` 运行时），无需额外安装任何运行环境，双击即可完成安装并生成桌面/开始菜单快捷方式。
-2. **绿色便携单文件版**：`蜜柑磁链助手-2.0.0-便携单文件版.exe`
+2. **绿色便携单文件版**：`蜜柑磁链助手-2.1.0-便携单文件版.exe`
    - 体积轻巧，解压/下载后双击 `蜜柑磁链助手.exe` 即可使用（本机需已安装 `.NET 8 Desktop Runtime x64`）。
 
 > 如网络访问蜜柑主站较慢，可在软件内 **设置 -> 网络与镜像源** 中切换镜像站点（如 `https://mikanime.tv`）或调整代理模式（默认自动跟随系统代理，内置 Clash / Clash Verge / v2rayN 一键预设）。
@@ -53,6 +54,7 @@
      - **网络与镜像源**：内联配置主站/镜像地址、系统/自定义/直连代理、请求超时与实时连接测试。
      - **PikPak 自动化**：内联配置 `PikPak.exe` 路径（支持注册表自动检测与自动识别模式重启）、目标云盘文件夹与自动化等待时间。
      - **下载队列与日志**：直接查看 `pikpak-auto.log` 最近日志、打开配置目录或清空队列。
+     - **数据备份与恢复**：导出追番、搜索历史与全部设置到 `.json` 备份文件，支持换机/重装后「完整恢复」或「仅合并追番与搜索记录」。
      - **偏好与缓存**：一键切换浅色/深色主题、快速测试连接、清空搜索记录、清理季度缓存。
 
 ---
@@ -106,6 +108,7 @@
 │   ├── Assets/
 │   │   └── app.ico                       # 多尺寸抗锯齿圆角应用图标 (16~256px)
 │   ├── Models/
+│   │   ├── AppBackupPackage.cs           # 备份导出与跨机恢复数据封装模型
 │   │   ├── AppConfig.cs                  # 应用配置与布局/PikPak/追番持久化模型
 │   │   ├── BangumiCard.cs                # 番剧海报卡片与 WatchStatus 状态模型
 │   │   ├── DownloadTaskItem.cs           # PikPak 下载队列任务模型
@@ -156,6 +159,14 @@ dotnet publish desktop/MikanMagnetApp.csproj -c Release -r win-x64 --self-contai
 dotnet publish desktop/MikanMagnetApp.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o installer/publish
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" "installer/setup.iss"
 ```
+
+---
+
+## 更新日志 (v2.1.0)
+
+- **数据备份与恢复**：新增设置页 Bento 备份卡片与内联子面板，支持一键导出可读 UTF-8 `.json` 备份、完整恢复或仅合并追番/搜索历史、自动保留恢复前快照（`config.pre-restore.bak.json`）、跨电脑自动适配 `PikPak.exe` 路径与窗口坐标，并兼容导入旧版 `config.json`。
+- **PikPak 合集下载与队列检测加固**：修复合集展开多集时因界面文本增多或未识别 `暂无下载中的任务` 导致的误删与中止清理问题；合集优先定位外层文件夹一次触发下载，并支持无外层文件夹散落多集时的滚轮翻页遍历；移除盲点蓝色按钮风险，加固下载确认弹窗与目标文件夹导航。
+- **UI 细节与交互打磨**：左侧导航栏与悬浮按钮长按改为真圆角胶囊中性灰高亮并在按住期间持续显示；设置页「工作区统计」扩展对齐后两列并加深中性卡片表面层次；设置页反馈横幅支持自动定时淡出隐藏；移除导航与卡片按钮默认虚线焦点框。
 
 ---
 

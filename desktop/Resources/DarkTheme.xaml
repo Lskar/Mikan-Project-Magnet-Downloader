@@ -41,6 +41,7 @@
   <SolidColorBrush x:Key="FabHoverBrush" Color="#32632E"/>
   <SolidColorBrush x:Key="FabFgBrush" Color="#C2F5BA"/>
   <SolidColorBrush x:Key="NavIndicatorBrush" Color="#2C4729"/>
+  <SolidColorBrush x:Key="NavPressPillBrush" Color="#2AE4EAE0"/>
   <SolidColorBrush x:Key="NavInactiveIconBrush" Color="#9FA99A"/>
   <SolidColorBrush x:Key="NavActiveIconBrush" Color="#D7F5D0"/>
   <SolidColorBrush x:Key="PosterCardBgBrush" Color="#1A1F18"/>
@@ -56,8 +57,10 @@
   <SolidColorBrush x:Key="BentoBlueBgBrush" Color="#183942"/>
   <SolidColorBrush x:Key="BentoBlueHoverBrush" Color="#1F4752"/>
   <SolidColorBrush x:Key="BentoBlueFgBrush" Color="#BEEBF7"/>
-  <SolidColorBrush x:Key="BentoNeutralBgBrush" Color="#1E241C"/>
-  <SolidColorBrush x:Key="BentoNeutralHoverBrush" Color="#272F25"/>
+  <SolidColorBrush x:Key="StatsCardBgBrush" Color="#222920"/>
+  <SolidColorBrush x:Key="BentoSoftCardBgBrush" Color="#1A2018"/>
+  <SolidColorBrush x:Key="BentoNeutralBgBrush" Color="#21281F"/>
+  <SolidColorBrush x:Key="BentoNeutralHoverBrush" Color="#2B3428"/>
 
   <SolidColorBrush x:Key="SearchPillBgBrush" Color="#222820"/>
   <SolidColorBrush x:Key="SearchPillFocusBgBrush" Color="#171C16"/>

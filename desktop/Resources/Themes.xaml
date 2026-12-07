@@ -231,6 +231,7 @@
     <Setter Property="Background" Value="{DynamicResource FabBgBrush}"/>
     <Setter Property="Foreground" Value="{DynamicResource FabFgBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
     <Setter Property="Cursor" Value="Hand"/>
     <Setter Property="RenderTransformOrigin" Value="0.5,0.5"/>
     <Setter Property="RenderTransform">
@@ -246,15 +247,10 @@
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="Button">
-          <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="16" ClipToBounds="True">
+          <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="16">
             <Grid>
-              <Ellipse x:Name="ripple" Width="56" Height="56" Fill="{DynamicResource AccentBrush}" Opacity="0"
-                       HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False"
-                       RenderTransformOrigin="0.5,0.5">
-                <Ellipse.RenderTransform>
-                  <ScaleTransform ScaleX="0.2" ScaleY="0.2"/>
-                </Ellipse.RenderTransform>
-              </Ellipse>
+              <Border x:Name="pressOverlay" CornerRadius="16" Background="{DynamicResource NavPressPillBrush}"
+                      Opacity="0" IsHitTestVisible="False"/>
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Grid>
           </Border>
@@ -292,17 +288,7 @@
                   <Storyboard>
                     <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" To="0.93" Duration="0:0:0.08"/>
                     <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" To="0.93" Duration="0:0:0.08"/>
-                    <DoubleAnimation Storyboard.TargetName="ripple" Storyboard.TargetProperty="Opacity" From="0.26" To="0" Duration="0:0:0.30"/>
-                    <DoubleAnimation Storyboard.TargetName="ripple" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" From="0.2" To="1.5" Duration="0:0:0.30">
-                      <DoubleAnimation.EasingFunction>
-                        <CubicEase EasingMode="EaseOut"/>
-                      </DoubleAnimation.EasingFunction>
-                    </DoubleAnimation>
-                    <DoubleAnimation Storyboard.TargetName="ripple" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" From="0.2" To="1.5" Duration="0:0:0.30">
-                      <DoubleAnimation.EasingFunction>
-                        <CubicEase EasingMode="EaseOut"/>
-                      </DoubleAnimation.EasingFunction>
-                    </DoubleAnimation>
+                    <DoubleAnimation Storyboard.TargetName="pressOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.10"/>
                   </Storyboard>
                 </BeginStoryboard>
               </Trigger.EnterActions>
@@ -311,6 +297,11 @@
                   <Storyboard>
                     <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.14"/>
                     <DoubleAnimation Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.14"/>
+                    <DoubleAnimation Storyboard.TargetName="pressOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18">
+                      <DoubleAnimation.EasingFunction>
+                        <CubicEase EasingMode="EaseOut"/>
+                      </DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
                   </Storyboard>
                 </BeginStoryboard>
               </Trigger.ExitActions>
@@ -339,6 +330,7 @@
     <Setter Property="Width" Value="72"/>
     <Setter Property="Height" Value="64"/>
     <Setter Property="Margin" Value="0,8"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
     <Setter Property="Cursor" Value="Hand"/>
     <Setter Property="Template">
       <Setter.Value>
@@ -358,15 +350,18 @@
                     <ScaleTransform ScaleX="0.35" ScaleY="0.85"/>
                   </Border.RenderTransform>
                 </Border>
-                <!-- Ink Ripple Overlay -->
-                <Border CornerRadius="17" ClipToBounds="True" IsHitTestVisible="False">
-                  <Ellipse x:Name="rippleCircle" Width="60" Height="60" Fill="{DynamicResource AccentBrush}"
+                <!-- Rounded-Capsule Hold-Highlight & Expanding Ripple Overlay -->
+                <Grid Width="58" Height="34" IsHitTestVisible="False">
+                  <Grid.Clip>
+                    <RectangleGeometry Rect="0,0,58,34" RadiusX="17" RadiusY="17"/>
+                  </Grid.Clip>
+                  <Ellipse x:Name="rippleCircle" Width="70" Height="70" Fill="{DynamicResource NavPressPillBrush}"
                            Opacity="0" HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
                     <Ellipse.RenderTransform>
-                      <ScaleTransform ScaleX="0.2" ScaleY="0.2"/>
+                      <ScaleTransform ScaleX="0.32" ScaleY="0.32"/>
                     </Ellipse.RenderTransform>
                   </Ellipse>
-                </Border>
+                </Grid>
                 <!-- Vector Icon with Bounce Scale -->
                 <Path x:Name="icon" Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
                       Fill="{DynamicResource NavInactiveIconBrush}" Stretch="Uniform" Width="21" Height="21"
@@ -420,15 +415,15 @@
               <Trigger.EnterActions>
                 <BeginStoryboard>
                   <Storyboard>
-                    <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" To="0.88" Duration="0:0:0.08"/>
-                    <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" To="0.88" Duration="0:0:0.08"/>
-                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="Opacity" From="0.26" To="0" Duration="0:0:0.32"/>
-                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" From="0.2" To="1.6" Duration="0:0:0.32">
+                    <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" To="0.90" Duration="0:0:0.08"/>
+                    <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" To="0.90" Duration="0:0:0.08"/>
+                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.10"/>
+                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" From="0.32" To="1.28" Duration="0:0:0.20">
                       <DoubleAnimation.EasingFunction>
                         <CubicEase EasingMode="EaseOut"/>
                       </DoubleAnimation.EasingFunction>
                     </DoubleAnimation>
-                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" From="0.2" To="1.6" Duration="0:0:0.32">
+                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" From="0.32" To="1.28" Duration="0:0:0.20">
                       <DoubleAnimation.EasingFunction>
                         <CubicEase EasingMode="EaseOut"/>
                       </DoubleAnimation.EasingFunction>
@@ -441,6 +436,11 @@
                   <Storyboard>
                     <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.14"/>
                     <DoubleAnimation Storyboard.TargetName="icon" Storyboard.TargetProperty="RenderTransform.(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.14"/>
+                    <DoubleAnimation Storyboard.TargetName="rippleCircle" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18">
+                      <DoubleAnimation.EasingFunction>
+                        <CubicEase EasingMode="EaseOut"/>
+                      </DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
                   </Storyboard>
                 </BeginStoryboard>
               </Trigger.ExitActions>
@@ -651,6 +651,7 @@
   <!-- Interactive Bento Card Button with Smooth Lift + Press Squish Animation -->
   <Style x:Key="BentoCardButtonStyle" TargetType="Button">
     <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
     <Setter Property="Cursor" Value="Hand"/>
     <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
     <Setter Property="VerticalContentAlignment" Value="Stretch"/>

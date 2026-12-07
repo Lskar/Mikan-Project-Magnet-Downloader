@@ -26,6 +26,19 @@ void AssertTrue(bool cond, string label)
     if (!cond) throw new Exception($"Assertion failed [{label}]: expected true");
 }
 
+void AssertThrows<TEx>(Action action, string label) where TEx : Exception
+{
+    try
+    {
+        action();
+    }
+    catch (TEx)
+    {
+        return;
+    }
+    throw new Exception($"Assertion failed [{label}]: expected exception {typeof(TEx).Name}");
+}
+
 // 1. Metadata tests (15 fansub titles)
 {
     var cases = new[]
@@ -469,6 +482,117 @@ void AssertTrue(bool cond, string label)
             PikPakService.EvaluateDeviceDownloadQueueState(new[] { "Episode04.mkv", "下载失败" }).State,
             "failed",
             "Failed when item failed");
+
+        // Regression tests for crowded / expanded batch rows (must NEVER misclassify as idle and delete early!)
+        var crowdedTexts = new List<string> { "PC 上的下载", "下载中", "已完成" };
+        for (var ep = 1; ep <= 12; ep++)
+        {
+            crowdedTexts.Add($"[LoliHouse] Nozomanu Fushi no Boukensha - {ep:00} [WebRip 1080p].mkv");
+        }
+        for (var k = 0; k < 119; k++)
+        {
+            crowdedTexts.Add($"row_attr_{k}");
+        }
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(crowdedTexts).State,
+            "active",
+            "134-text batch queue with .mkv rows stays active without speed/%");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "下载中", "12.5 MB / 450.2 MB" }).State,
+            "active",
+            "Size progress ratio stays active");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "下载中", "1 / 12" }).State,
+            "active",
+            "File count progress ratio stays active");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "下载中 12", "已完成 0" }).State,
+            "active",
+            "Space-separated active badge stays active");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "下载中", "等待中" }).State,
+            "active",
+            "Waiting state stays active");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "下载中", "解析中" }).State,
+            "active",
+            "Parsing state stays active");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(Array.Empty<string>()).State,
+            "wrong_view",
+            "Empty UIA list reports wrong_view");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "全部文件", "番剧下载", "[LoliHouse] Nozomanu [01-12]" }).State,
+            "wrong_view",
+            "Non-downloads view reports wrong_view");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "已完成", "清空记录", "OldAnime01.mkv" }).State,
+            "wrong_view",
+            "Completed tab reports wrong_view");
+        var unrecognized25 = Enumerable.Range(1, 25).Select(i => $"misc_{i}").Concat(new[] { "PC 上的下载", "下载中" }).ToArray();
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(unrecognized25).State,
+            "uncertain",
+            "Crowded unrecognized downloads view reports uncertain rather than idle");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "已完成", "全部暂停", "全部开始", "最大并行: 5", "暂无下载中的任务" }).State,
+            "idle",
+            "Idle when real PikPak empty notice '暂无下载中的任务' is shown");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中 1", "32.9 MB/s", "高速下载中...", "最大并行: 5", "[LoliHouse] Nozomanu [01-12]", "0 / 12" }).State,
+            "active",
+            "Active when real PikPak batch download row is shown");
+
+        // Batch / collection detection & file-vs-folder classification tests
+        AssertTrue(
+            PikPakService.IsBatchCollectionTask(new MikanMagnetApp.Models.DownloadTaskItem
+            {
+                Title = "[LoliHouse] Nozomanu Fushi no Boukensha [01-12][WebRip 1080p HEVC-10bit AAC]",
+                EpisodeDisplay = "01-12"
+            }),
+            "Detects [01-12] batch with EpisodeDisplay");
+        AssertTrue(
+            PikPakService.IsBatchCollectionTask(new MikanMagnetApp.Models.DownloadTaskItem
+            {
+                Title = "[LoliHouse] Nozomanu Fushi no Boukensha [01-12][WebRip 1080p HEVC-10bit AAC]",
+                EpisodeDisplay = ""
+            }),
+            "Detects [01-12] batch from title even when EpisodeDisplay is empty");
+        AssertTrue(
+            PikPakService.IsBatchCollectionTask(new MikanMagnetApp.Models.DownloadTaskItem
+            {
+                Title = "某番剧 全12集 合集 1080p",
+                EpisodeDisplay = ""
+            }),
+            "Detects Chinese collection keywords");
+        AssertTrue(
+            !PikPakService.IsBatchCollectionTask(new MikanMagnetApp.Models.DownloadTaskItem
+            {
+                Title = "[LoliHouse] Nozomanu Fushi no Boukensha - 05 [WebRip 1080p]",
+                EpisodeDisplay = "EP 05"
+            }),
+            "Single EP task is not classified as batch");
+        AssertTrue(
+            !PikPakService.LooksLikeMediaOrSubtitleFileName("[LoliHouse] Nozomanu Fushi no Boukensha [01-12][WebRip 1080p HEVC-10bit AAC]"),
+            "Collection folder name is not a media filename");
+        AssertTrue(
+            PikPakService.LooksLikeMediaOrSubtitleFileName("[LoliHouse] Nozomanu Fushi no Boukensha - 01 [WebRip 1080p].mkv"),
+            "Episode .mkv file is recognized as media filename");
+
+        // Download confirmation modal guard tests (never blindly click arbitrary blue buttons)
+        AssertTrue(
+            PikPakService.IsDownloadConfirmModalOpen(new[] { "下载到设备", "保存到", "D:\\Downloads", "无需确认直接下载", "取消", "下载" }),
+            "Recognizes real download-to-device confirmation modal");
+        AssertTrue(
+            !PikPakService.IsDownloadConfirmModalOpen(new[] { "最近保存", "[LoliHouse] EP01.mkv", "Premium" }),
+            "Does not misclassify file list as download confirmation modal");
+        AssertTrue(
+            !PikPakService.IsDownloadConfirmModalOpen(new[] { "下载到设备", "重命名", "删除" }),
+            "Does not misclassify right-click context menu as download confirmation modal");
+        AssertTrue(
+            !PikPakService.IsDownloadConfirmModalOpen(new[] { "删除文件吗？", "15天内可在回收站中找回文件", "取消", "删除" }),
+            "Does not misclassify trash modal as download confirmation modal");
+
         AssertTrue(PikPakService.IsValidContextDeleteMenuLabel("删除 [Delete]"), "Allows 删除 [Delete]");
 
         // Modal dialog classification safety tests (must distinguish Trash vs Rename vs Permanent Delete)
@@ -500,6 +624,109 @@ void AssertTrue(bool cond, string label)
         AssertEq(MikanMagnetApp.MainWindow.ComputeStickyVerticalOffset(-212, 3000, 900, 700), 312.0, "Sticky centered mid-scroll");
         AssertEq(MikanMagnetApp.MainWindow.ComputeStickyVerticalOffset(-2400, 3000, 900, 700), 2300.0, "Sticky bottom clamped to workspace");
         AssertEq(MikanMagnetApp.MainWindow.ComputeStickyVerticalOffset(-50, 700, 900, 700), 0.0, "Sticky when workspace equals panel height");
+
+        // Data backup export & restore tests (full restore + cross-PC PikPak adaptation + merge mode + raw config compatibility)
+        var backupFilePath = Path.Combine(tempDir, "exported-backup.json");
+        var sourceConfig = new AppConfig
+        {
+            BaseUrl = "https://mikanime.tv",
+            ProxyMode = "custom",
+            ProxyUrl = "http://127.0.0.1:7897",
+            TimeoutSeconds = 25,
+            Theme = "Dark",
+            SearchHistory = new List<string> { "芙莉莲", "药屋少女", "芙莉莲" },
+            PikPakExePath = @"Z:\OldMachine\PikPak\PikPak.exe",
+            PikPakCloudFolderName = "动画收藏",
+            PikPakAutoConfirm = false,
+            PikPakAutoDownloadToDevice = true,
+            PikPakCleanupCloudAfterDownload = true,
+            PikPakConfirmDelayMs = 2200,
+            PikPakCloudWaitSeconds = 12,
+            WindowWidth = 1400,
+            WindowHeight = 900,
+            WindowLeft = 20,
+            WindowTop = 30,
+            FavoriteBangumis = new List<FavoriteBangumi>
+            {
+                new() { Id = "4092", Title = "冷淡的佐藤同学只对我撒娇", WatchStatus = "watching" },
+                new() { Id = "3743", Title = "朋友的妹妹只喜欢烦我", WatchStatus = "watched" }
+            }
+        };
+        var exportedPkg = svc.ExportBackup(backupFilePath, sourceConfig);
+        AssertEq(exportedPkg.Format, AppBackupPackage.FormatId, "Backup FormatId matches");
+        AssertEq(exportedPkg.SchemaVersion, AppBackupPackage.CurrentSchemaVersion, "Backup SchemaVersion matches");
+        AssertTrue(File.Exists(backupFilePath), "Exported backup JSON file exists");
+        var rawBackupJson = File.ReadAllText(backupFilePath, Encoding.UTF8);
+        AssertTrue(rawBackupJson.Contains("冷淡的佐藤同学只对我撒娇", StringComparison.Ordinal), "Exported JSON keeps readable Chinese text");
+
+        var readPkg = ConfigService.ReadBackupFile(backupFilePath);
+        AssertEq(readPkg.Data.BaseUrl, "https://mikanime.tv", "ReadBackupFile restores BaseUrl");
+        AssertEq(readPkg.Data.Theme, "Dark", "ReadBackupFile restores Theme");
+        AssertEq(readPkg.Data.PikPakCloudFolderName, "动画收藏", "ReadBackupFile restores PikPakCloudFolderName");
+        AssertEq(readPkg.Data.FavoriteBangumis.Count, 2, "ReadBackupFile restores 2 favorite bangumis");
+        AssertEq(readPkg.Data.FavoriteBangumis[1].WatchStatus, "watched", "ReadBackupFile preserves WatchStatus");
+        AssertEq(readPkg.Data.SearchHistory.Count, 2, "ReadBackupFile deduplicates SearchHistory");
+
+        var currentPcConfig = new AppConfig
+        {
+            BaseUrl = "https://mikanani.me",
+            Theme = "Light",
+            PikPakCloudFolderName = "番剧下载",
+            WindowWidth = 1720,
+            WindowHeight = 1040,
+            WindowLeft = 120,
+            WindowTop = 55,
+            SearchHistory = new List<string> { "药屋少女", "间谍过家家" },
+            FavoriteBangumis = new List<FavoriteBangumi>
+            {
+                new() { Id = "3743", Title = "朋友的妹妹只喜欢烦我", WatchStatus = "watching" },
+                new() { Id = "9999", Title = "本地已有番剧", WatchStatus = "wish" }
+            }
+        };
+
+        // Full overwrite restore adapts missing PikPak path & preserves live window bounds
+        var fullRestore = svc.RestoreFromBackup(
+            readPkg,
+            currentPcConfig,
+            mergeOnly: false,
+            detectPikPakExe: () => @"C:\NewPC\PikPak\PikPak.exe",
+            fileExists: _ => false);
+        AssertEq(fullRestore.RestoredConfig.BaseUrl, "https://mikanime.tv", "Full restore updates BaseUrl");
+        AssertEq(fullRestore.RestoredConfig.Theme, "Dark", "Full restore updates Theme");
+        AssertEq(fullRestore.RestoredConfig.PikPakExePath, @"C:\NewPC\PikPak\PikPak.exe", "Full restore auto-adapts missing PikPak path on new PC");
+        AssertTrue(fullRestore.PikPakPathAutoAdjusted, "Full restore flags PikPakPathAutoAdjusted");
+        AssertEq(fullRestore.RestoredConfig.WindowLeft, 120.0, "Full restore preserves current PC WindowLeft");
+        AssertEq(fullRestore.RestoredConfig.WindowWidth, 1720.0, "Full restore preserves current PC WindowWidth");
+        AssertTrue(!string.IsNullOrEmpty(fullRestore.SafetyBackupPath) && File.Exists(fullRestore.SafetyBackupPath), "Full restore creates pre-restore safety snapshot");
+
+        // Full overwrite restore clears missing PikPak path to empty when none detected locally
+        var fullRestoreNoExe = svc.RestoreFromBackup(
+            readPkg,
+            currentPcConfig,
+            mergeOnly: false,
+            detectPikPakExe: () => "",
+            fileExists: _ => false);
+        AssertEq(fullRestoreNoExe.RestoredConfig.PikPakExePath, "", "Full restore resets missing PikPak path to auto-detect when absent locally");
+
+        // Merge-only restore keeps current settings while deduplicating and adding new favorites + search history
+        var mergeRestore = svc.RestoreFromBackup(readPkg, currentPcConfig, mergeOnly: true);
+        AssertEq(mergeRestore.RestoredConfig.BaseUrl, "https://mikanani.me", "Merge restore keeps current BaseUrl");
+        AssertEq(mergeRestore.RestoredConfig.Theme, "Light", "Merge restore keeps current Theme");
+        AssertEq(mergeRestore.RestoredConfig.PikPakCloudFolderName, "番剧下载", "Merge restore keeps current PikPak folder");
+        AssertEq(mergeRestore.AppliedFavorites, 1, "Merge restore adds 1 new favorite without duplicating existing 3743");
+        AssertEq(mergeRestore.RestoredConfig.FavoriteBangumis.Count, 3, "Merge restore totals 3 favorites");
+        AssertEq(mergeRestore.AppliedHistory, 1, "Merge restore adds 1 new search term without duplicating 药屋少女");
+        AssertEq(mergeRestore.RestoredConfig.SearchHistory.Count, 3, "Merge restore totals 3 search history items");
+
+        // Raw config.json compatibility & invalid file rejection
+        var rawCfgCompat = ConfigService.ReadBackupFile(cfgPath);
+        AssertTrue(rawCfgCompat.Data.FavoriteBangumis.Count >= 0 && rawCfgCompat.Format == "RawConfig", "ReadBackupFile supports raw config.json directly");
+        var badJsonPath = Path.Combine(tempDir, "broken.json");
+        File.WriteAllText(badJsonPath, "{ invalid json");
+        AssertThrows<ArgumentException>(() => ConfigService.ReadBackupFile(badJsonPath), "Rejects malformed JSON");
+        var unrelatedJsonPath = Path.Combine(tempDir, "unrelated.json");
+        File.WriteAllText(unrelatedJsonPath, "{\"hello\":\"world\"}");
+        AssertThrows<ArgumentException>(() => ConfigService.ReadBackupFile(unrelatedJsonPath), "Rejects unrelated JSON object");
     }
     finally
     {
@@ -558,7 +785,9 @@ void AssertTrue(bool cond, string label)
         "RowSelectedEvenBrush", "RowSelectedOddBrush",
         "RowSelectedEvenBorderBrush", "RowSelectedOddBorderBrush",
         "InputBgBrush", "InputFocusBgBrush",
-        "InputBorderBrush", "InputHoverBorderBrush", "InputTopShadeBrush"
+        "InputBorderBrush", "InputHoverBorderBrush", "InputTopShadeBrush",
+        "NavPressPillBrush",
+        "StatsCardBgBrush", "BentoSoftCardBgBrush", "BentoNeutralBgBrush"
     };
     foreach (var themeFileName in new[] { "LightTheme.xaml", "DarkTheme.xaml" })
     {
@@ -583,6 +812,8 @@ void AssertTrue(bool cond, string label)
             $"{themeFileName} InputBgBrush differs from BgSoftBrush");
         AssertTrue(!string.Equals(colorMap["InputBorderBrush"], colorMap["BorderBrushTheme"], StringComparison.OrdinalIgnoreCase),
             $"{themeFileName} InputBorderBrush differs from BorderBrushTheme");
+        AssertTrue(!string.Equals(colorMap["BentoNeutralBgBrush"], colorMap["BgBrush"], StringComparison.OrdinalIgnoreCase),
+            $"{themeFileName} BentoNeutralBgBrush differs from BgBrush");
     }
     Console.WriteLine("[PASS] LightTheme & DarkTheme selected-row stripes & input contrast brushes");
 }

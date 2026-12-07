@@ -2,7 +2,7 @@
 
 #define MyAppName "蜜柑磁链助手"
 #define MyAppEngName "Mikan Magnet Studio"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "Mikan Magnet Studio"
 #define MyAppExeName "蜜柑磁链助手.exe"
 
