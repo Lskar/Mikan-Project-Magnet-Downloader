@@ -22,9 +22,9 @@
 
 前往本仓库的 [Releases 页面](https://github.com/Lskar/Mikan-Project-Magnet-Downloader/releases) 下载对应版本：
 
-1. **标准安装版（推荐）**：`蜜柑磁链助手-Setup-2.1.0.exe`
+1. **标准安装版（推荐）**：`MikanMagnetStudio-Setup-2.1.0.exe`
    - 基于 Inno Setup 6 构建的 Windows x64 安装包（自包含 `.NET 8` 运行时），无需额外安装任何运行环境，双击即可完成安装并生成桌面/开始菜单快捷方式。
-2. **绿色便携单文件版**：`蜜柑磁链助手-2.1.0-便携单文件版.exe`
+2. **绿色便携单文件版**：`MikanMagnetStudio-Portable-2.1.0.exe`
    - 体积轻巧，解压/下载后双击 `蜜柑磁链助手.exe` 即可使用（本机需已安装 `.NET 8 Desktop Runtime x64`）。
 
 > 如网络访问蜜柑主站较慢，可在软件内 **设置 -> 网络与镜像源** 中切换镜像站点（如 `https://mikanime.tv`）或调整代理模式（默认自动跟随系统代理，内置 Clash / Clash Verge / v2rayN 一键预设）。
