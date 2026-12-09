@@ -13,6 +13,7 @@
 - [配置与数据存储说明](#配置与数据存储说明)
 - [项目结构](#项目结构)
 - [从源码构建、测试与打包](#从源码构建测试与打包)
+- [更新日志 (v2.1.1)](#更新日志-v211)
 - [更新日志 (v2.1.0)](#更新日志-v210)
 - [更新日志 (v2.0.0)](#更新日志-v200)
 
@@ -22,9 +23,9 @@
 
 前往本仓库的 [Releases 页面](https://github.com/Lskar/Mikan-Project-Magnet-Downloader/releases) 下载对应版本：
 
-1. **标准安装版（推荐）**：`MikanMagnetStudio-Setup-2.1.0.exe`
+1. **标准安装版（推荐）**：`MikanMagnetStudio-Setup-2.1.1.exe`
    - 基于 Inno Setup 6 构建的 Windows x64 安装包（自包含 `.NET 8` 运行时），无需额外安装任何运行环境，双击即可完成安装并生成桌面/开始菜单快捷方式。
-2. **绿色便携单文件版**：`MikanMagnetStudio-Portable-2.1.0.exe`
+2. **绿色便携单文件版**：`MikanMagnetStudio-Portable-2.1.1.exe`
    - 体积轻巧，解压/下载后双击 `蜜柑磁链助手.exe` 即可使用（本机需已安装 `.NET 8 Desktop Runtime x64`）。
 
 > 如网络访问蜜柑主站较慢，可在软件内 **设置 -> 网络与镜像源** 中切换镜像站点（如 `https://mikanime.tv`）或调整代理模式（默认自动跟随系统代理，内置 Clash / Clash Verge / v2rayN 一键预设）。
@@ -159,6 +160,14 @@ dotnet publish desktop/MikanMagnetApp.csproj -c Release -r win-x64 --self-contai
 dotnet publish desktop/MikanMagnetApp.csproj -c Release -r win-x64 --self-contained true -p:DebugType=None -p:DebugSymbols=false -o installer/publish
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" "installer/setup.iss"
 ```
+
+---
+
+## 更新日志 (v2.1.1)
+
+- **PikPak 后台静默提交与目录校验**：优先通过 UIA `InvokePattern` 打开云下载与提交、`ValuePattern.SetValue` 静默填入磁链，彻底移除运行过程中的前台窗口/焦点抢占；增加目标文件夹切换失败防呆，避免误存至默认目录。
+- **云端保存稳定等待与防重复下载**：新增 `WaitForCloudSavesCompleteAsync` 阶段，待全部条目云端保存完成且网格布局连续两轮稳定后再触发设备下载；单集下载改为两阶段精确匹配并拦截集数冲突与跨任务抢占，每次右键前实时重算卡片坐标，杜绝错位与重复下载。
+- **下载队列空状态与自动回收修复**：忽略 PikPak「下载中」界面独立数字/加号角标（如 `0`、`1`、`265`、`99+`），修复下载完成后误判 `uncertain` 而不触发回收的问题；补全目标文件夹双击进入校验与 `小时前` 时间戳解析。
 
 ---
 

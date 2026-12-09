@@ -3067,6 +3067,7 @@ public static class PikPakService
                 if (text.StartsWith("最大并行", StringComparison.OrdinalIgnoreCase) ||
                     text.StartsWith("Max concurrent", StringComparison.OrdinalIgnoreCase) ||
                     text.Contains("引荐奖励计划", StringComparison.OrdinalIgnoreCase)) continue;
+                if (Regex.IsMatch(text, @"^\d{1,6}\+?$")) continue;
 
                 if (Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)/s", RegexOptions.IgnoreCase) ||
                     Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*%") ||

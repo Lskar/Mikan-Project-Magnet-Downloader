@@ -545,6 +545,14 @@ void AssertThrows<TEx>(Action action, string label) where TEx : Exception
             "idle",
             "Idle when left-sidebar chrome labels appear alongside '暂无下载中的任务'");
         AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "已完成", "暂无下载中的任务", "1", "0", "265" }).State,
+            "idle",
+            "Idle when standalone numeric badge counters appear alongside '暂无下载中的任务'");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "已完成", "暂无下载中的任务", "99+" }).State,
+            "idle",
+            "Idle when standalone numeric-plus badge appears alongside '暂无下载中的任务'");
+        AssertEq(
             PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中 1", "32.9 MB/s", "高速下载中...", "最大并行: 5", "[LoliHouse] Nozomanu [01-12]", "0 / 12" }).State,
             "active",
             "Active when real PikPak batch download row is shown");
