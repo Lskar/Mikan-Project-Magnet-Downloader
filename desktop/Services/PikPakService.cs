@@ -125,6 +125,12 @@ public static class PikPakService
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
@@ -431,6 +437,26 @@ public static class PikPakService
 
     private static List<IntPtr> FindPikPakWindowHandles() => FindAllVisiblePikPakWindows(400, 300);
 
+    public static int ScorePikPakWindowCandidate(string? className, string? title, int width, int height, bool hasVisibleRenderWidget)
+    {
+        var score = 0;
+        if (string.Equals(className, "Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 1000;
+        }
+        if (!string.IsNullOrWhiteSpace(title) && title.Contains("PikPak", StringComparison.OrdinalIgnoreCase))
+        {
+            score += 500;
+        }
+        if (hasVisibleRenderWidget)
+        {
+            score += 200;
+        }
+        var areaBonus = (int)(((long)Math.Max(0, width) * Math.Max(0, height)) / 50000L);
+        score += Math.Clamp(areaBonus, 0, 199);
+        return score;
+    }
+
     private static List<IntPtr> FindAllVisiblePikPakWindows(int minWidth, int minHeight)
     {
         var pids = new HashSet<int>();
@@ -440,24 +466,36 @@ public static class PikPakService
             proc.Dispose();
         }
 
-        var handles = new List<IntPtr>();
-        if (pids.Count == 0) return handles;
+        var scored = new List<(IntPtr Hwnd, int Score)>();
+        if (pids.Count == 0) return new List<IntPtr>();
 
         EnumWindows((hwnd, lParam) =>
         {
-            if (!IsWindowVisible(hwnd)) return true;
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
             GetWindowThreadProcessId(hwnd, out var pid);
             if (pids.Contains((int)pid))
             {
-                if (GetWindowRect(hwnd, out var r) && (r.Right - r.Left) >= minWidth && (r.Bottom - r.Top) >= minHeight)
+                if (GetWindowRect(hwnd, out var r))
                 {
-                    handles.Add(hwnd);
+                    var width = r.Right - r.Left;
+                    var height = r.Bottom - r.Top;
+                    if (width >= minWidth && height >= minHeight)
+                    {
+                        var clsSb = new StringBuilder(128);
+                        _ = GetClassName(hwnd, clsSb, clsSb.Capacity);
+                        var titleSb = new StringBuilder(256);
+                        _ = GetWindowText(hwnd, titleSb, titleSb.Capacity);
+                        var rw = FindRenderWidgetHwnd(hwnd);
+                        var hasVisibleRw = rw != IntPtr.Zero && rw != hwnd && IsWindowVisible(rw);
+                        var score = ScorePikPakWindowCandidate(clsSb.ToString(), titleSb.ToString(), width, height, hasVisibleRw);
+                        scored.Add((hwnd, score));
+                    }
                 }
             }
             return true;
         }, IntPtr.Zero);
 
-        return handles;
+        return scored.OrderByDescending(x => x.Score).Select(x => x.Hwnd).ToList();
     }
 
     private static double GetDpiScale(IntPtr hwnd)
@@ -472,10 +510,25 @@ public static class PikPakService
     {
         try
         {
-            var path = Path.Combine(ConfigService.ResolveDataDirectory(), "pikpak-auto.log");
+            var dir = ConfigService.ResolveDataDirectory();
+            var path = Path.Combine(dir, "pikpak-auto.log");
             var line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}\r\n";
-            if (reset) File.WriteAllText(path, line);
-            else File.AppendAllText(path, line);
+            if (reset)
+            {
+                try
+                {
+                    if (File.Exists(path) && new FileInfo(path).Length > 0)
+                    {
+                        File.Copy(path, Path.Combine(dir, "pikpak-auto.prev.log"), overwrite: true);
+                    }
+                }
+                catch { /* ignore prev log backup errors */ }
+                File.WriteAllText(path, line);
+            }
+            else
+            {
+                File.AppendAllText(path, line);
+            }
         }
         catch
         {
@@ -496,7 +549,9 @@ public static class PikPakService
     private static IntPtr FindRenderWidgetHwnd(IntPtr topHwnd)
     {
         if (topHwnd == IntPtr.Zero) return IntPtr.Zero;
-        var found = IntPtr.Zero;
+        var bestVisible = IntPtr.Zero;
+        long bestVisibleArea = 0;
+        var fallbackAny = IntPtr.Zero;
         try
         {
             EnumChildWindows(topHwnd, (child, lParam) =>
@@ -505,8 +560,19 @@ public static class PikPakService
                 _ = GetClassName(child, sb, sb.Capacity);
                 if (string.Equals(sb.ToString(), "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase))
                 {
-                    found = child;
-                    return false;
+                    if (fallbackAny == IntPtr.Zero)
+                    {
+                        fallbackAny = child;
+                    }
+                    if (IsWindowVisible(child) && GetWindowRect(child, out var cr))
+                    {
+                        var area = (long)Math.Max(0, cr.Right - cr.Left) * Math.Max(0, cr.Bottom - cr.Top);
+                        if (area > bestVisibleArea)
+                        {
+                            bestVisibleArea = area;
+                            bestVisible = child;
+                        }
+                    }
                 }
                 return true;
             }, IntPtr.Zero);
@@ -515,7 +581,61 @@ public static class PikPakService
         {
             // Fall back to topHwnd
         }
-        return found != IntPtr.Zero ? found : topHwnd;
+        if (bestVisible != IntPtr.Zero) return bestVisible;
+        return fallbackAny != IntPtr.Zero ? fallbackAny : topHwnd;
+    }
+
+    private static string DescribeWindowForDiag(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return $"hwnd=0x{hwnd.ToInt64():X} (invalid)";
+        var cls = new StringBuilder(128);
+        _ = GetClassName(hwnd, cls, cls.Capacity);
+        var title = new StringBuilder(256);
+        _ = GetWindowText(hwnd, title, title.Capacity);
+        _ = GetWindowRect(hwnd, out var r);
+        var rw = FindRenderWidgetHwnd(hwnd);
+        var rwInfo = "none";
+        if (rw != IntPtr.Zero && rw != hwnd && GetWindowRect(rw, out var rr))
+        {
+            rwInfo = $"0x{rw.ToInt64():X}({rr.Right - rr.Left}x{rr.Bottom - rr.Top},vis={IsWindowVisible(rw)})";
+        }
+        else if (rw == hwnd)
+        {
+            rwInfo = "topHwnd";
+        }
+        return $"hwnd=0x{hwnd.ToInt64():X} cls={cls} title='{title}' vis={IsWindowVisible(hwnd)} iconic={IsIconic(hwnd)} rect=({r.Left},{r.Top},{r.Right - r.Left}x{r.Bottom - r.Top}) render={rwInfo}";
+    }
+
+    private static string CollectVisibleUiaSample(IntPtr hwnd, int maxItems = 18)
+    {
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return "(no UIA root)";
+            var all = root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            for (var i = 0; i < all.Count && list.Count < maxItems; i++)
+            {
+                try
+                {
+                    var el = all[i];
+                    if (!el.Current.IsEnabled || el.Current.IsOffscreen) continue;
+                    var nm = (el.Current.Name ?? "").Trim();
+                    if (string.IsNullOrEmpty(nm) || !seen.Add(nm)) continue;
+                    list.Add(nm);
+                }
+                catch
+                {
+                    continue;
+                }
+            }
+            return list.Count > 0 ? string.Join(" | ", list) : "(empty visible UIA)";
+        }
+        catch
+        {
+            return "(UIA sample failed)";
+        }
     }
 
     private static void EnsureWindowReadyInBackground(IntPtr hwnd, IntPtr previousForeground = default)
@@ -530,13 +650,19 @@ public static class PikPakService
         KeepPikPakInBackground(hwnd, previousForeground);
     }
 
-    private static void KeepPikPakInBackground(IntPtr hwnd, IntPtr previousForeground)
+    private static void KeepPikPakInBackground(IntPtr hwnd, IntPtr previousForeground, bool restorePreviousForeground = false)
     {
-        if (hwnd == IntPtr.Zero || previousForeground == IntPtr.Zero || previousForeground == hwnd) return;
+        if (hwnd == IntPtr.Zero) return;
         if (GetForegroundWindow() == hwnd)
         {
             _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            _ = SetForegroundWindow(previousForeground);
+            if (restorePreviousForeground &&
+                previousForeground != IntPtr.Zero &&
+                previousForeground != hwnd &&
+                IsWindow(previousForeground))
+            {
+                _ = SetForegroundWindow(previousForeground);
+            }
         }
     }
 
@@ -554,6 +680,8 @@ public static class PikPakService
         }
 
         var lp = MakeLParam(pt.X, pt.Y);
+        _ = PostMessage(target, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+        Thread.Sleep(20);
         _ = PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
         Thread.Sleep(20);
         _ = PostMessage(target, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
@@ -573,6 +701,8 @@ public static class PikPakService
         }
 
         var lp = MakeLParam(pt.X, pt.Y);
+        _ = PostMessage(target, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+        Thread.Sleep(20);
         _ = PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
         Thread.Sleep(20);
         _ = PostMessage(target, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
@@ -596,6 +726,8 @@ public static class PikPakService
         }
 
         var lp = MakeLParam(pt.X, pt.Y);
+        _ = PostMessage(target, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+        Thread.Sleep(20);
         _ = PostMessage(target, WM_MOUSEMOVE, IntPtr.Zero, lp);
         Thread.Sleep(20);
         _ = PostMessage(target, WM_RBUTTONDOWN, (IntPtr)MK_RBUTTON, lp);
@@ -1006,13 +1138,22 @@ public static class PikPakService
         return (winRect.Left + hit.Value.CenterX, winRect.Top + hit.Value.CenterY, hit.Value.RectWidth, hit.Value.RectHeight);
     }
 
-    private static async Task<IntPtr> EnsurePikPakRunningAsync(string exePath, CancellationToken ct)
+    private static async Task<(IntPtr Hwnd, bool WasFreshLaunchOrRestore)> EnsurePikPakRunningAsync(
+        string exePath,
+        IntPtr previousForeground,
+        CancellationToken ct)
     {
         var existing = FindPikPakWindowHandles();
         if (existing.Count > 0)
         {
-            EnsureWindowReadyInBackground(existing[0]);
-            return existing[0];
+            var wasIconic = IsIconic(existing[0]);
+            EnsureWindowReadyInBackground(existing[0], previousForeground);
+            if (wasIconic)
+            {
+                await Task.Delay(450, ct).ConfigureAwait(false);
+            }
+            LogDiag($"PikPak window already visible: {DescribeWindowForDiag(existing[0])}");
+            return (existing[0], false);
         }
 
         if (!string.IsNullOrEmpty(exePath))
@@ -1020,21 +1161,68 @@ public static class PikPakService
             LaunchPikPakWithAccessibility(exePath);
         }
 
-        for (int i = 0; i < 24; i++)
+        IntPtr hwnd = IntPtr.Zero;
+        for (int i = 0; i < 40; i++)
         {
             ct.ThrowIfCancellationRequested();
             var handles = FindPikPakWindowHandles();
             if (handles.Count > 0)
             {
-                _ = SetWindowPos(handles[0], HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                await Task.Delay(900, ct).ConfigureAwait(false);
-                EnsureWindowReadyInBackground(handles[0]);
-                return handles[0];
+                hwnd = handles[0];
+                _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                KeepPikPakInBackground(hwnd, previousForeground, restorePreviousForeground: true);
+                await Task.Delay(700, ct).ConfigureAwait(false);
+                KeepPikPakInBackground(hwnd, previousForeground, restorePreviousForeground: true);
+                break;
             }
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
 
-        return IntPtr.Zero;
+        if (hwnd == IntPtr.Zero) return (IntPtr.Zero, false);
+
+        // Wait until PikPak's Electron web UI finishes rendering its left sidebar and mounts its render widget silently
+        for (var rPoll = 0; rPoll < 30; rPoll++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (rPoll == 0 && FindRenderWidgetHwnd(hwnd) == hwnd)
+            {
+                _ = SendMessageTimeout(hwnd, WM_GETOBJECT, IntPtr.Zero, (IntPtr)UIA_ROOT_OBJECT_ID, SMTO_ABORTIFHUNG, 300, out _);
+            }
+            if (!IsUiaTreeAccessible(hwnd))
+            {
+                await TryEnableChromiumUiaAsync(hwnd, ct).ConfigureAwait(false);
+            }
+
+            if (GetWindowRect(hwnd, out var wr))
+            {
+                var sc = GetDpiScale(hwnd);
+                var sidebarReady = FindUiaElementByName(
+                    hwnd,
+                    new[] { "云下载", "Cloud Download", "离线下载", "全部文件", "All Files", "最近保存", "Recent" },
+                    (el, r) => r.Left < wr.Left + 260 * sc) != null;
+
+                if (!sidebarReady)
+                {
+                    sidebarReady = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: true) != null;
+                }
+
+                var renderMounted = FindRenderWidgetHwnd(hwnd) != hwnd || rPoll >= 4;
+                if (sidebarReady && renderMounted)
+                {
+                    LogDiag($"PikPak UI ready after fresh launch/restore (poll {rPoll + 1}): {DescribeWindowForDiag(hwnd)}");
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    return (hwnd, true);
+                }
+            }
+
+            if (rPoll < 29)
+            {
+                await Task.Delay(400, ct).ConfigureAwait(false);
+            }
+        }
+
+        LogDiag($"PikPak fresh window reached sidebar readiness timeout; continuing silently: {DescribeWindowForDiag(hwnd)}");
+        return (hwnd, true);
     }
 
     private static bool IsUiaTreeAccessible(IntPtr hwnd)
@@ -1161,6 +1349,43 @@ public static class PikPakService
         {
             return null;
         }
+    }
+
+    private static bool TryInvokeUiaElement(AutomationElement? el, int maxAncestorHops = 3)
+    {
+        if (el == null) return false;
+        try
+        {
+            var cur = el;
+            var walker = TreeWalker.ControlViewWalker;
+            for (var hop = 0; hop <= maxAncestorHops && cur != null; hop++)
+            {
+                var ct = cur.Current.ControlType;
+                if (hop > 0 && (ct == ControlType.Window || ct == ControlType.Pane || ct == ControlType.Document))
+                {
+                    break;
+                }
+
+                if (cur.TryGetCurrentPattern(InvokePattern.Pattern, out var invPat) && invPat is InvokePattern inv)
+                {
+                    inv.Invoke();
+                    return true;
+                }
+
+                if (cur.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selPat) && selPat is SelectionItemPattern sip)
+                {
+                    sip.Select();
+                    return true;
+                }
+
+                cur = walker.GetParent(cur);
+            }
+        }
+        catch
+        {
+            // Ignore transient UIA invoke errors
+        }
+        return false;
     }
 
     private static bool InvokeOrClickElement(IntPtr topHwnd, AutomationElement el, bool doubleClick = false)
@@ -1296,6 +1521,13 @@ public static class PikPakService
             return mins >= 0 && mins <= elapsedMins + 0.5;
         }
 
+        var hoursMatch = Regex.Match(s, @"(\d+)\s*(?:小时前|hours?\s*ago)", RegexOptions.IgnoreCase);
+        if (hoursMatch.Success && int.TryParse(hoursMatch.Groups[1].Value, out var hours))
+        {
+            var elapsedMins = Math.Max(0.0, (now - submitStartTime).TotalMinutes);
+            return hours >= 1 && hours * 60 <= elapsedMins + 35.0;
+        }
+
         var dtMatch = Regex.Match(s, @"(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})");
         if (dtMatch.Success &&
             int.TryParse(dtMatch.Groups[1].Value, out var year) &&
@@ -1367,6 +1599,61 @@ public static class PikPakService
         return true;
     }
 
+    public static bool HasConflictingEpisodeNumber(string? pikPakLabel, DownloadTaskItem? task)
+    {
+        if (string.IsNullOrWhiteSpace(pikPakLabel) || task == null || IsBatchCollectionTask(task))
+        {
+            return false;
+        }
+        var ep = (task.EpisodeDisplay ?? "").Trim();
+        if (!ep.StartsWith("EP ", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var taskEp = ep.Substring(3).Trim();
+        if (!Regex.IsMatch(taskEp, @"^\d{1,3}$"))
+        {
+            return false;
+        }
+        var m = Regex.Match(pikPakLabel.Trim(), @"(?:-\s*|EP\s*|第)(\d{1,3})\b", RegexOptions.IgnoreCase);
+        if (!m.Success)
+        {
+            return false;
+        }
+        return !string.Equals(m.Groups[1].Value.TrimStart('0'), taskEp.TrimStart('0'), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static (bool Ready, string Reason) EvaluateCloudSaveReadiness(
+        int freshUniqueCount,
+        int expectedTaskCount,
+        bool hasBatchTasks,
+        int consecutiveStablePolls,
+        double elapsedSeconds,
+        double maxWaitSeconds)
+    {
+        if (expectedTaskCount <= 0)
+        {
+            return (true, "无预期任务");
+        }
+        if (freshUniqueCount >= expectedTaskCount && consecutiveStablePolls >= 2)
+        {
+            return (true, hasBatchTasks
+                ? $"合集云端保存完成且列表稳定 ({freshUniqueCount} 项)"
+                : $"全部 {freshUniqueCount}/{expectedTaskCount} 项已保存且列表稳定");
+        }
+        if (freshUniqueCount > 0 && elapsedSeconds >= maxWaitSeconds && consecutiveStablePolls >= 2)
+        {
+            return (true, $"等待已达上限，当前 {freshUniqueCount}/{expectedTaskCount} 项已稳定");
+        }
+        if (elapsedSeconds >= maxWaitSeconds + 10)
+        {
+            return (true, $"云端保存等待超时 ({freshUniqueCount}/{expectedTaskCount})");
+        }
+        return (false, hasBatchTasks
+            ? $"合集云端保存中 ({freshUniqueCount} 项，稳定 {consecutiveStablePolls}/2)"
+            : $"云端保存中 ({freshUniqueCount}/{expectedTaskCount}，稳定 {consecutiveStablePolls}/2)");
+    }
+
     private static readonly string[] ForbiddenDownloadKeywords =
     {
         "My Pack", "已选", "全选", "取消选择", "下载到设备", "下载到本地",
@@ -1426,20 +1713,66 @@ public static class PikPakService
         return names;
     }
 
-    private static async Task<bool> ClickSidebarCloudDownloadAsync(IntPtr hwnd, IntPtr previousForeground, CancellationToken ct)
+    private static readonly HashSet<string> SafeStartupDismissLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "我知道了", "暂不", "以后再说", "稍后再说", "跳过", "不再提示", "下次再说",
+        "Got it", "Maybe later", "Skip", "Not now"
+    };
+
+    public static bool IsSafeStartupDismissLabel(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label)) return false;
+        return SafeStartupDismissLabels.Contains(label.Trim());
+    }
+
+    public static bool IsFolderSelectorTitleText(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var s = text.Trim();
+        return s.Contains("选择文件夹", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("Select Folder", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("选择保存位置", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("选择目标文件夹", StringComparison.OrdinalIgnoreCase) ||
+               s.Contains("选择保存路径", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsConfirmButtonBelowTextarea(double buttonTop, double textareaBottom, double scale)
+    {
+        if (textareaBottom <= 0) return true;
+        var s = scale > 0 ? scale : 1.0;
+        return buttonTop >= textareaBottom - 12.0 * s;
+    }
+
+    private static async Task<bool> ClickSidebarCloudDownloadAsync(
+        IntPtr hwnd,
+        IntPtr previousForeground,
+        CancellationToken ct,
+        bool tryUiaInvokeFirst = true)
     {
         EnsureWindowReadyInBackground(hwnd, previousForeground);
         GetWindowRect(hwnd, out var winRect);
         var scale = GetDpiScale(hwnd);
+        var renderHwnd = FindRenderWidgetHwnd(hwnd);
 
         var btn = FindUiaElementByName(
             hwnd,
             new[] { "云下载", "Cloud Download", "离线下载" },
             (el, r) => r.Left < winRect.Left + 260 * scale && r.Top < winRect.Top + 260 * scale);
 
+        if (btn != null && tryUiaInvokeFirst && TryInvokeUiaElement(btn))
+        {
+            KeepPikPakInBackground(hwnd, previousForeground);
+            LogDiag($"Triggered sidebar '云下载' via UIA InvokePattern (render=0x{renderHwnd.ToInt64():X}).");
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            return true;
+        }
+
         if (btn != null && InvokeOrClickElement(hwnd, btn))
         {
             KeepPikPakInBackground(hwnd, previousForeground);
+            Rect btnRect = Rect.Empty;
+            try { btnRect = btn.Current.BoundingRectangle; } catch { btnRect = Rect.Empty; }
+            LogDiag($"Triggered sidebar '云下载' via UIA BackgroundClick at ({btnRect.Left + btnRect.Width / 2.0:F0},{btnRect.Top + btnRect.Height / 2.0:F0}) render=0x{renderHwnd.ToInt64():X}.");
             await Task.Delay(700, ct).ConfigureAwait(false);
             return true;
         }
@@ -1450,6 +1783,7 @@ public static class PikPakService
         {
             BackgroundClickScreenPoint(hwnd, blueSidebar.Value.ScreenX, blueSidebar.Value.ScreenY);
             KeepPikPakInBackground(hwnd, previousForeground);
+            LogDiag($"Triggered sidebar '云下载' via BlueSidebar visual scan at ({blueSidebar.Value.ScreenX},{blueSidebar.Value.ScreenY}) render=0x{renderHwnd.ToInt64():X}.");
             await Task.Delay(750, ct).ConfigureAwait(false);
             return true;
         }
@@ -1459,6 +1793,7 @@ public static class PikPakService
         var fallbackY = (int)Math.Round(winRect.Top + 108 * scale);
         BackgroundClickScreenPoint(hwnd, fallbackX, fallbackY);
         KeepPikPakInBackground(hwnd, previousForeground);
+        LogDiag($"Triggered sidebar '云下载' via coordinate fallback at ({fallbackX},{fallbackY}) render=0x{renderHwnd.ToInt64():X}.");
         await Task.Delay(750, ct).ConfigureAwait(false);
         return false;
     }
@@ -1570,8 +1905,7 @@ public static class PikPakService
         bool IsFolderSelectorVisible(RECT wr)
         {
             var texts = CollectVisibleContentTexts(hwnd, wr, scale);
-            return texts.Any(t => t.Contains("选择文件夹", StringComparison.OrdinalIgnoreCase) ||
-                                  t.Contains("Select Folder", StringComparison.OrdinalIgnoreCase));
+            return texts.Any(IsFolderSelectorTitleText);
         }
 
         AutomationElement? FindModifyButton(RECT wr, Rect taRect)
@@ -1611,12 +1945,11 @@ public static class PikPakService
 
             var titleEl = FindUiaElementByName(
                 hwnd,
-                new[] { "选择文件夹", "Select Folder" },
+                new[] { "选择文件夹", "Select Folder", "选择保存位置", "选择目标文件夹", "选择保存路径" },
                 (el, r) =>
                 {
                     var nm = (el.Current.Name ?? "").Trim();
-                    if (!nm.Contains("选择文件夹", StringComparison.OrdinalIgnoreCase) &&
-                        !nm.Contains("Select Folder", StringComparison.OrdinalIgnoreCase))
+                    if (!IsFolderSelectorTitleText(nm))
                     {
                         return false;
                     }
@@ -1649,7 +1982,7 @@ public static class PikPakService
             var minFooterTop = !titleRect.IsEmpty ? titleRect.Bottom + 80 * scale : wr.Top + 260 * scale;
             var footerAnchor = FindUiaElementByName(
                 hwnd,
-                new[] { "新建文件夹", "Create Folder", "New Folder", "确定", "Confirm", "OK", "取消", "Cancel" },
+                new[] { "新建文件夹", "创建文件夹", "Create Folder", "New Folder", "确定", "Confirm", "OK", "取消", "Cancel" },
                 (el, r) => r.Left >= modalLeft &&
                            r.Right <= modalRight &&
                            r.Top >= minFooterTop &&
@@ -1714,27 +2047,81 @@ public static class PikPakService
 
         if (!IsFolderSelectorVisible(winRect))
         {
-            if (modifyBtn == null || !InvokeOrClickElement(hwnd, modifyBtn))
+            if (modifyBtn == null)
             {
                 LogDiag($"Could not find '修改' button in cloud download dialog for folder '{folderName}'.");
                 return false;
             }
 
+            var invokedModify = TryInvokeUiaElement(modifyBtn);
+            if (!invokedModify && !InvokeOrClickElement(hwnd, modifyBtn))
+            {
+                LogDiag($"Failed to click or invoke '修改' button for folder '{folderName}'.");
+                return false;
+            }
+
             KeepPikPakInBackground(hwnd, previousForeground);
-            LogDiag($"Clicked '修改' save-location button in cloud download dialog; waiting for FolderSelector for '{folderName}'.");
-            await Task.Delay(650, ct).ConfigureAwait(false);
+            LogDiag($"Triggered '修改' save-location button (uiaInvoke={invokedModify}); waiting for FolderSelector for '{folderName}'.");
+
+            var selectorOpened = false;
+            for (var waitOpen = 0; waitOpen < 5; waitOpen++)
+            {
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(300, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                if (IsFolderSelectorVisible(winRect) || !GetFolderSelectorBounds(winRect).TitleRect.IsEmpty)
+                {
+                    selectorOpened = true;
+                    break;
+                }
+            }
+
+            if (!selectorOpened)
+            {
+                LogDiag($"FolderSelector did not open after first '修改' trigger; UIA=[{CollectVisibleUiaSample(hwnd)}]; retrying silently.");
+                GetWindowRect(hwnd, out winRect);
+                modifyBtn = FindModifyButton(winRect, textareaRect);
+                if (modifyBtn != null)
+                {
+                    if (!InvokeOrClickElement(hwnd, modifyBtn))
+                    {
+                        _ = TryInvokeUiaElement(modifyBtn);
+                    }
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                }
+
+                for (var waitSilentRetry = 0; waitSilentRetry < 5; waitSilentRetry++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(300, ct).ConfigureAwait(false);
+                    GetWindowRect(hwnd, out winRect);
+                    if (IsFolderSelectorVisible(winRect) || !GetFolderSelectorBounds(winRect).TitleRect.IsEmpty)
+                    {
+                        selectorOpened = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!selectorOpened)
+            {
+                LogDiag($"FolderSelector still did not open after silent retries for '{folderName}'; aborting folder selection.");
+                return false;
+            }
         }
 
-        // Wait for centered "选择文件夹" title element to mount
-        for (var waitSel = 0; waitSel < 8; waitSel++)
+        LogDiag($"FolderSelector visible; UIA=[{CollectVisibleUiaSample(hwnd)}]");
+
+        // Wait for centered FolderSelector title element to stabilize
+        for (var waitSel = 0; waitSel < 4; waitSel++)
         {
             ct.ThrowIfCancellationRequested();
             GetWindowRect(hwnd, out winRect);
             var b = GetFolderSelectorBounds(winRect);
             if (!b.TitleRect.IsEmpty) break;
-            if (waitSel < 7)
+            if (waitSel < 3)
             {
-                await Task.Delay(350, ct).ConfigureAwait(false);
+                await Task.Delay(250, ct).ConfigureAwait(false);
             }
         }
 
@@ -1744,6 +2131,26 @@ public static class PikPakService
             ct.ThrowIfCancellationRequested();
             GetWindowRect(hwnd, out winRect);
             folderEl = FindTargetFolderElement(winRect);
+
+            if (folderEl == null && poll == 2)
+            {
+                var bounds = GetFolderSelectorBounds(winRect);
+                var rootCrumb = FindUiaElementByName(
+                    hwnd,
+                    new[] { "全部文件", "My Files" },
+                    (el, r) => r.Left >= bounds.ModalLeft &&
+                               r.Right <= bounds.ModalRight &&
+                               r.Top < bounds.ListTop + 16 * scale &&
+                               r.Height <= 48 * scale);
+                if (rootCrumb != null && (TryInvokeUiaElement(rootCrumb) || InvokeOrClickElement(hwnd, rootCrumb)))
+                {
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                    LogDiag("Clicked '全部文件' root breadcrumb inside FolderSelector.");
+                    await Task.Delay(600, ct).ConfigureAwait(false);
+                    continue;
+                }
+            }
+
             if (folderEl == null && poll < 7)
             {
                 await Task.Delay(450, ct).ConfigureAwait(false);
@@ -1757,12 +2164,12 @@ public static class PikPakService
             var bounds = GetFolderSelectorBounds(winRect);
             var newFolderBtn = FindUiaElementByName(
                 hwnd,
-                new[] { "新建文件夹", "Create Folder", "New Folder" },
+                new[] { "新建文件夹", "创建文件夹", "Create Folder", "New Folder" },
                 (el, r) => r.Left >= bounds.ModalLeft &&
                            r.Right <= bounds.ModalRight &&
                            r.Top >= bounds.ListBottom - 12 * scale);
 
-            if (newFolderBtn != null && InvokeOrClickElement(hwnd, newFolderBtn))
+            if (newFolderBtn != null && (TryInvokeUiaElement(newFolderBtn) || InvokeOrClickElement(hwnd, newFolderBtn)))
             {
                 KeepPikPakInBackground(hwnd, previousForeground);
                 LogDiag($"Folder '{folderName}' not found in FolderSelector; clicked '新建文件夹' to create it.");
@@ -1798,7 +2205,7 @@ public static class PikPakService
         LogDiag($"Double-clicked folder '{folderName}' in FolderSelector to enter it.");
         await Task.Delay(800, ct).ConfigureAwait(false);
 
-        // Verify double-click actually entered the folder; retry once if the exact same list row is still unentered
+        // Verify double-click actually entered the folder; retry silently in background if the exact same list row is still unentered
         GetWindowRect(hwnd, out winRect);
         if (!folderRectBefore.IsEmpty)
         {
@@ -1809,10 +2216,20 @@ public static class PikPakService
                 try { afterRect = stillAtRow.Current.BoundingRectangle; } catch { afterRect = Rect.Empty; }
                 if (!afterRect.IsEmpty && Math.Abs(afterRect.Top - folderRectBefore.Top) <= 12 * scale)
                 {
-                    LogDiag($"Folder row '{folderName}' still at Y={afterRect.Top:F0} after first double-click; retrying double-click.");
-                    InvokeOrClickElement(hwnd, stillAtRow, doubleClick: true);
+                    LogDiag($"Folder row '{folderName}' still at Y={afterRect.Top:F0} after first double-click; retrying double-click + Return silently.");
+                    _ = InvokeOrClickElement(hwnd, stillAtRow, doubleClick: true);
                     KeepPikPakInBackground(hwnd, previousForeground);
-                    await Task.Delay(750, ct).ConfigureAwait(false);
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    GetWindowRect(hwnd, out winRect);
+                    var stillCheck = FindTargetFolderElement(winRect);
+                    if (stillCheck != null)
+                    {
+                        _ = InvokeOrClickElement(hwnd, stillCheck, doubleClick: false);
+                        await Task.Delay(150, ct).ConfigureAwait(false);
+                        BackgroundSendKey(hwnd, VK_RETURN, 0x1C);
+                        KeepPikPakInBackground(hwnd, previousForeground);
+                        await Task.Delay(450, ct).ConfigureAwait(false);
+                    }
                     GetWindowRect(hwnd, out winRect);
                 }
             }
@@ -1838,14 +2255,28 @@ public static class PikPakService
             });
 
         var confirmed = false;
-        if (confirmFolderBtn != null && InvokeOrClickElement(hwnd, confirmFolderBtn))
+        if (confirmFolderBtn != null)
         {
-            KeepPikPakInBackground(hwnd, previousForeground);
-            LogDiag($"Confirmed target folder '{folderName}' via UIA '确定' button inside FolderSelector.");
-            await Task.Delay(650, ct).ConfigureAwait(false);
-            confirmed = true;
+            if (TryInvokeUiaElement(confirmFolderBtn))
+            {
+                KeepPikPakInBackground(hwnd, previousForeground);
+                LogDiag($"Confirmed target folder '{folderName}' via UIA InvokePattern on '确定'.");
+                await Task.Delay(500, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                confirmed = !IsFolderSelectorVisible(winRect);
+            }
+
+            if (!confirmed && InvokeOrClickElement(hwnd, confirmFolderBtn))
+            {
+                KeepPikPakInBackground(hwnd, previousForeground);
+                LogDiag($"Clicked '确定' inside FolderSelector for '{folderName}'.");
+                await Task.Delay(600, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                confirmed = !IsFolderSelectorVisible(winRect);
+            }
         }
-        else if (IsFolderSelectorVisible(winRect))
+
+        if (!confirmed && IsFolderSelectorVisible(winRect))
         {
             var blueBtn = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
             if (blueBtn != null)
@@ -1854,7 +2285,8 @@ public static class PikPakService
                 KeepPikPakInBackground(hwnd, previousForeground);
                 LogDiag($"Confirmed target folder '{folderName}' via blue button fallback.");
                 await Task.Delay(650, ct).ConfigureAwait(false);
-                confirmed = true;
+                GetWindowRect(hwnd, out winRect);
+                confirmed = !IsFolderSelectorVisible(winRect);
             }
         }
 
@@ -1877,7 +2309,7 @@ public static class PikPakService
         return true;
     }
 
-    private static async Task<bool> FocusPasteAndSubmitCloudDownloadAsync(
+    private static async Task<(bool Ok, string FailureReason)> FocusPasteAndSubmitCloudDownloadAsync(
         IntPtr hwnd,
         string magnetPayload,
         AppConfig cfg,
@@ -1920,19 +2352,93 @@ public static class PikPakService
             return null;
         }
 
-        // Wait for the Cloud Download modal textarea to mount
+        // Wait for the Cloud Download modal textarea to mount (3-tier self-healing on tray-restore/popup stalls)
         AutomationElement? textareaEl = null;
-        for (var poll = 0; poll < 8 && textareaEl == null; poll++)
+        for (var poll = 0; poll < 6 && textareaEl == null; poll++)
         {
             ct.ThrowIfCancellationRequested();
             GetWindowRect(hwnd, out winRect);
             textareaEl = FindCloudTextareaElement(winRect);
-            if (textareaEl == null && poll < 7)
+            if (textareaEl == null && poll < 5)
             {
                 await Task.Delay(200, ct).ConfigureAwait(false);
             }
         }
 
+        void TryDismissStartupPromoModal(RECT wr)
+        {
+            try
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return;
+                var all = root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition);
+                for (int i = 0; i < all.Count; i++)
+                {
+                    try
+                    {
+                        var el = all[i];
+                        if (!el.Current.IsEnabled || el.Current.IsOffscreen) continue;
+                        var nm = (el.Current.Name ?? "").Trim();
+                        if (!IsSafeStartupDismissLabel(nm)) continue;
+                        var r = el.Current.BoundingRectangle;
+                        if (r.IsEmpty || r.Top <= wr.Top + 60 * scale) continue;
+                        if (TryInvokeUiaElement(el) || InvokeOrClickElement(hwnd, el))
+                        {
+                            LogDiag($"Dismissed startup promo/notice button '{nm}'.");
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient UIA errors
+            }
+        }
+
+        for (var openRetry = 0; openRetry < 2 && textareaEl == null; openRetry++)
+        {
+            ct.ThrowIfCancellationRequested();
+            GetWindowRect(hwnd, out winRect);
+            if (openRetry == 0)
+            {
+                LogDiag($"Cloud download textarea not mounted after first sidebar click ({DescribeWindowForDiag(hwnd)}); UIA=[{CollectVisibleUiaSample(hwnd)}]; trying Escape + safe dismiss + UIA Invoke.");
+                BackgroundSendKey(hwnd, VK_ESCAPE, 0x01);
+                KeepPikPakInBackground(hwnd, previousForeground);
+                await Task.Delay(250, ct).ConfigureAwait(false);
+                TryDismissStartupPromoModal(winRect);
+                await Task.Delay(200, ct).ConfigureAwait(false);
+                await ClickSidebarCloudDownloadAsync(hwnd, previousForeground, ct, tryUiaInvokeFirst: true).ConfigureAwait(false);
+            }
+            else
+            {
+                LogDiag($"Cloud download textarea still not mounted; retrying silent background click on '云下载' ({DescribeWindowForDiag(hwnd)}).");
+                await ClickSidebarCloudDownloadAsync(hwnd, previousForeground, ct, tryUiaInvokeFirst: false).ConfigureAwait(false);
+            }
+
+            for (var poll = 0; poll < 8 && textareaEl == null; poll++)
+            {
+                ct.ThrowIfCancellationRequested();
+                GetWindowRect(hwnd, out winRect);
+                textareaEl = FindCloudTextareaElement(winRect);
+                if (textareaEl == null && poll < 7)
+                {
+                    await Task.Delay(250, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        if (textareaEl == null && IsUiaTreeAccessible(hwnd))
+        {
+            LogDiag($"Cloud download modal textarea still unavailable with accessible UIA tree ({DescribeWindowForDiag(hwnd)}); UIA=[{CollectVisibleUiaSample(hwnd)}]; aborting submit.");
+            return (false, "未能打开 PikPak「云下载」弹窗，请确认 PikPak 已登录且无遮挡弹窗后重试");
+        }
+
+        var hadTextareaInitially = textareaEl != null;
         Rect textareaRect = Rect.Empty;
         if (textareaEl != null)
         {
@@ -1944,57 +2450,203 @@ public static class PikPakService
         if (!string.IsNullOrEmpty(cloudFolder))
         {
             var folderOk = await SelectCloudDownloadFolderInDialogAsync(hwnd, cloudFolder, textareaRect, previousForeground, ct).ConfigureAwait(false);
+            if (!folderOk)
+            {
+                LogDiag($"First attempt to select folder '{cloudFolder}' returned False; retrying once before submitting.");
+                await Task.Delay(400, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                folderOk = await SelectCloudDownloadFolderInDialogAsync(hwnd, cloudFolder, textareaRect, previousForeground, ct).ConfigureAwait(false);
+            }
             LogDiag($"SelectCloudDownloadFolderInDialogAsync('{cloudFolder}') -> {folderOk}");
+
             GetWindowRect(hwnd, out winRect);
             textareaEl = FindCloudTextareaElement(winRect);
+            if (textareaEl != null) hadTextareaInitially = true;
             textareaRect = Rect.Empty;
             if (textareaEl != null)
             {
                 try { textareaRect = textareaEl.Current.BoundingRectangle; } catch { textareaRect = Rect.Empty; }
             }
+
+            if (!folderOk)
+            {
+                var modifyOnSaveRow = FindUiaElementByName(
+                    hwnd,
+                    new[] { "修改", "Modify", "Change" },
+                    (el, r) =>
+                    {
+                        var nm = (el.Current.Name ?? "").Trim();
+                        if (!string.Equals(nm, "修改", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(nm, "Modify", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(nm, "Change", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                        return r.Width <= 140 * scale && r.Height <= 50 * scale && r.Left >= winRect.Left + 180 * scale;
+                    });
+                if (modifyOnSaveRow != null)
+                {
+                    Rect modRect = Rect.Empty;
+                    try { modRect = modifyOnSaveRow.Current.BoundingRectangle; } catch { modRect = Rect.Empty; }
+                    var saveRowLabels = CollectVisibleLabeledElements(hwnd, winRect, scale);
+                    if (!IsFolderAlreadySelectedOnSaveRow(modRect, saveRowLabels, cloudFolder, scale))
+                    {
+                        LogDiag($"Target folder guard triggered: save row beside '修改' does NOT show '{cloudFolder}'; dismissing modal to avoid saving into default folder.");
+                        await DismissModalCancelOrEscapeAsync(hwnd, winRect, scale, previousForeground, ct).ConfigureAwait(false);
+                        return (false, $"未能切换到指定云盘文件夹「{cloudFolder}」，已取消提交以免保存到默认目录");
+                    }
+                }
+            }
         }
 
-        if (textareaEl != null && !textareaRect.IsEmpty)
+        bool? TryReadTextareaHasMagnet(AutomationElement? el)
         {
+            if (el == null) return null;
             try
             {
-                BackgroundClickScreenPoint(
-                    hwnd,
-                    (int)Math.Round(textareaRect.Left + Math.Min(textareaRect.Width / 2.0, 120 * scale)),
-                    (int)Math.Round(textareaRect.Top + Math.Min(textareaRect.Height / 2.0, 40 * scale)));
-                KeepPikPakInBackground(hwnd, previousForeground);
-                await Task.Delay(280, ct).ConfigureAwait(false);
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp)
+                {
+                    var val = vp.Current.Value ?? "";
+                    return val.Contains("magnet:", StringComparison.OrdinalIgnoreCase);
+                }
             }
             catch
             {
-                // Ignore transient click error
+                // Ignore transient ValuePattern errors
             }
-        }
-        else
-        {
-            // UIA unavailable: wait briefly for modal mount animation before typing
-            await Task.Delay(350, ct).ConfigureAwait(false);
+            try
+            {
+                if (el.TryGetCurrentPattern(TextPattern.Pattern, out var tPat) && tPat is TextPattern tp)
+                {
+                    var val = tp.DocumentRange.GetText(-1) ?? "";
+                    return val.Contains("magnet:", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                // Ignore transient TextPattern errors
+            }
+            return null;
         }
 
-        LogDiag($"Typing {magnetPayload.Split('\n').Length} magnet lines into cloud dialog...");
-        await BackgroundTypeTextAsync(hwnd, magnetPayload, ct).ConfigureAwait(false);
-        KeepPikPakInBackground(hwnd, previousForeground);
-        LogDiag("Finished typing magnets into cloud dialog.");
+        var usedValuePattern = false;
+
+        async Task<bool> PopulateTextareaWithMagnetsAsync(bool forceTypingFallback = false)
+        {
+            GetWindowRect(hwnd, out winRect);
+            textareaEl = FindCloudTextareaElement(winRect) ?? textareaEl;
+
+            if (!forceTypingFallback)
+            {
+                // Tier 1: Silent UIA ValuePattern.SetValue (never steals foreground focus)
+                if (textareaEl != null)
+                {
+                    try
+                    {
+                        if (textareaEl.TryGetCurrentPattern(ValuePattern.Pattern, out var vPat) && vPat is ValuePattern vp && !vp.Current.IsReadOnly)
+                        {
+                            vp.SetValue(magnetPayload);
+                            await Task.Delay(220, ct).ConfigureAwait(false);
+                            GetWindowRect(hwnd, out winRect);
+                            textareaEl = FindCloudTextareaElement(winRect) ?? textareaEl;
+                            if (TryReadTextareaHasMagnet(textareaEl) == true)
+                            {
+                                usedValuePattern = true;
+                                LogDiag("Populated cloud textarea via UIA ValuePattern.SetValue.");
+                                return true;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Fall through to silent WM_CHAR tier
+                    }
+                }
+            }
+
+            // Tier 2: Silent background click + WM_CHAR typing (no SetFocus / no foreground wake)
+            GetWindowRect(hwnd, out winRect);
+            textareaEl = FindCloudTextareaElement(winRect) ?? textareaEl;
+            if (textareaEl != null)
+            {
+                try
+                {
+                    var r = textareaEl.Current.BoundingRectangle;
+                    if (!r.IsEmpty)
+                    {
+                        BackgroundClickScreenPoint(
+                            hwnd,
+                            (int)Math.Round(r.Left + Math.Min(r.Width / 2.0, 120 * scale)),
+                            (int)Math.Round(r.Top + Math.Min(r.Height / 2.0, 40 * scale)));
+                        KeepPikPakInBackground(hwnd, previousForeground);
+                    }
+                }
+                catch
+                {
+                    // Ignore transient click error
+                }
+                await Task.Delay(200, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await Task.Delay(350, ct).ConfigureAwait(false);
+            }
+
+            LogDiag(forceTypingFallback
+                ? $"Typing {magnetPayload.Split('\n').Length} magnet lines silently via WM_CHAR fallback to refresh form state..."
+                : $"Typing {magnetPayload.Split('\n').Length} magnet lines silently into cloud dialog...");
+            await BackgroundTypeTextAsync(hwnd, magnetPayload, ct).ConfigureAwait(false);
+            KeepPikPakInBackground(hwnd, previousForeground);
+            await Task.Delay(220, ct).ConfigureAwait(false);
+            usedValuePattern = false;
+            LogDiag("Finished typing magnets into cloud dialog.");
+
+            GetWindowRect(hwnd, out winRect);
+            textareaEl = FindCloudTextareaElement(winRect) ?? textareaEl;
+            var presentAfterType = TryReadTextareaHasMagnet(textareaEl);
+            LogDiag($"Textarea magnet presence after silent WM_CHAR: {presentAfterType}");
+            return presentAfterType != false;
+        }
+
+        _ = await PopulateTextareaWithMagnetsAsync().ConfigureAwait(false);
+
         await Task.Delay(Math.Clamp(cfg.PikPakConfirmDelayMs, 500, 10000), ct).ConfigureAwait(false);
 
-        if (!cfg.PikPakAutoConfirm) return true;
+        if (!cfg.PikPakAutoConfirm) return (true, "");
 
+        var didMidLoopRepopulate = false;
+        var lastAttemptUsedInvoke = false;
         for (var attempt = 0; attempt < 6; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             EnsureWindowReadyInBackground(hwnd, previousForeground);
             GetWindowRect(hwnd, out winRect);
 
+            if (attempt == 2 && !didMidLoopRepopulate && hadTextareaInitially)
+            {
+                var curTa = FindCloudTextareaElement(winRect);
+                var hasMagnetNow = curTa != null ? TryReadTextareaHasMagnet(curTa) : null;
+                if (curTa != null && (hasMagnetNow != true || usedValuePattern))
+                {
+                    didMidLoopRepopulate = true;
+                    LogDiag($"Cloud download modal still open at attempt 3 (hasMagnet={hasMagnetNow}, usedValuePattern={usedValuePattern}); repopulating textarea silently.");
+                    _ = await PopulateTextareaWithMagnetsAsync(forceTypingFallback: hasMagnetNow == true && usedValuePattern).ConfigureAwait(false);
+                    await Task.Delay(750, ct).ConfigureAwait(false);
+                    GetWindowRect(hwnd, out winRect);
+                }
+            }
+
+            var currentTaForBounds = FindCloudTextareaElement(winRect);
+            if (currentTaForBounds != null)
+            {
+                try { textareaRect = currentTaForBounds.Current.BoundingRectangle; } catch { /* keep previous textareaRect */ }
+            }
+
             var clickedX = -1;
             var clickedY = -1;
             var clickedViaUiaInvoke = false;
 
-            // Layer 1: UIA keyword scan across Button / Text / Custom / Group / Pane controls in main content/dialog area
+            // Layer 1: UIA keyword scan below textarea across Button / Text / Custom / Group / Pane controls
             var confirmBtn = FindUiaElementByName(
                 hwnd,
                 ConfirmButtonKeywords,
@@ -2011,6 +2663,7 @@ public static class PikPakService
                     }
 
                     if (r.Left < winRect.Left + 185 * scale || r.Top < winRect.Top + 110 * scale) return false;
+                    if (!textareaRect.IsEmpty && !IsConfirmButtonBelowTextarea(r.Top, textareaRect.Bottom, scale)) return false;
                     if (r.Width < 50 * scale || r.Width > 500 * scale || r.Height < 20 * scale || r.Height > 80 * scale) return false;
                     var nm = (el.Current.Name ?? "").Trim();
                     return !ExcludeButtonKeywords.Any(ex => nm.Contains(ex, StringComparison.OrdinalIgnoreCase));
@@ -2018,20 +2671,31 @@ public static class PikPakService
 
             if (confirmBtn != null)
             {
+                var btnName = "";
+                var btnType = "";
                 try
                 {
+                    btnName = (confirmBtn.Current.Name ?? "").Trim();
+                    btnType = confirmBtn.Current.ControlType.ProgrammaticName;
                     var rect = confirmBtn.Current.BoundingRectangle;
                     if (!rect.IsEmpty && rect.Width > 2 && rect.Height > 2)
                     {
                         clickedX = (int)Math.Round(rect.Left + rect.Width / 2.0);
                         clickedY = (int)Math.Round(rect.Top + rect.Height / 2.0);
-                        BackgroundClickScreenPoint(hwnd, clickedX, clickedY);
-                        LogDiag($"Clicked cloud confirm button via UIA at ({clickedX},{clickedY}).");
                     }
-                    else if (InvokeOrClickElement(hwnd, confirmBtn))
+
+                    var preferInvoke = attempt % 2 == 0 || !lastAttemptUsedInvoke;
+                    if (preferInvoke && TryInvokeUiaElement(confirmBtn))
                     {
                         clickedViaUiaInvoke = true;
-                        LogDiag("Invoked cloud confirm button via UIA InvokePattern.");
+                        lastAttemptUsedInvoke = true;
+                        LogDiag($"Invoked cloud confirm button '{btnName}' ({btnType}) via UIA InvokePattern (attempt {attempt + 1}).");
+                    }
+                    else if (clickedX >= 0)
+                    {
+                        BackgroundClickScreenPoint(hwnd, clickedX, clickedY);
+                        lastAttemptUsedInvoke = false;
+                        LogDiag($"Clicked cloud confirm button '{btnName}' ({btnType}) via UIA at ({clickedX},{clickedY}) (attempt {attempt + 1}).");
                     }
                     KeepPikPakInBackground(hwnd, previousForeground);
                 }
@@ -2041,7 +2705,7 @@ public static class PikPakService
                 }
             }
 
-            // Layer 2: Background PrintWindow scan for primary-blue button (#306EFF)
+            // Layer 2: Background PrintWindow scan for primary-blue button (#306EFF) below textarea
             if (!clickedViaUiaInvoke && clickedX < 0)
             {
                 var blueHit = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
@@ -2051,19 +2715,34 @@ public static class PikPakService
                     clickedY = blueHit.Value.ScreenY;
                     BackgroundClickScreenPoint(hwnd, clickedX, clickedY);
                     KeepPikPakInBackground(hwnd, previousForeground);
-                    LogDiag($"Clicked cloud confirm button via visual scan at ({clickedX},{clickedY}).");
+                    lastAttemptUsedInvoke = false;
+                    LogDiag($"Clicked cloud confirm button via visual scan at ({clickedX},{clickedY}) (attempt {attempt + 1}).");
                 }
             }
 
             if (clickedViaUiaInvoke)
             {
-                await Task.Delay(500, ct).ConfigureAwait(false);
-                return true;
+                await Task.Delay(700, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                if (!hadTextareaInitially || FindCloudTextareaElement(winRect) == null)
+                {
+                    LogDiag("Cloud download modal closed after confirm invoke.");
+                    return (true, "");
+                }
+                LogDiag("Cloud download modal still open after confirm invoke; retrying...");
+                continue;
             }
 
             if (clickedX >= 0)
             {
-                await Task.Delay(650, ct).ConfigureAwait(false);
+                await Task.Delay(700, ct).ConfigureAwait(false);
+                GetWindowRect(hwnd, out winRect);
+                if (!hadTextareaInitially || FindCloudTextareaElement(winRect) == null)
+                {
+                    LogDiag("Cloud download modal closed after confirm click.");
+                    return (true, "");
+                }
+
                 var secondCheck = FindPikPakBlueButtonOnScreen(hwnd, sidebarOnly: false);
                 if (secondCheck != null &&
                     Math.Abs(secondCheck.Value.ScreenX - clickedX) <= 10 &&
@@ -2071,9 +2750,17 @@ public static class PikPakService
                 {
                     BackgroundClickScreenPoint(hwnd, secondCheck.Value.ScreenX, secondCheck.Value.ScreenY);
                     KeepPikPakInBackground(hwnd, previousForeground);
-                    await Task.Delay(450, ct).ConfigureAwait(false);
+                    await Task.Delay(650, ct).ConfigureAwait(false);
+                    GetWindowRect(hwnd, out winRect);
+                    if (FindCloudTextareaElement(winRect) == null)
+                    {
+                        LogDiag("Cloud download modal closed after second confirm click.");
+                        return (true, "");
+                    }
                 }
-                return true;
+
+                LogDiag("Cloud download modal still open after confirm click; retrying...");
+                continue;
             }
 
             if (attempt < 5)
@@ -2083,9 +2770,10 @@ public static class PikPakService
         }
 
         // Last resort: Ctrl+Enter posted in background
+        LogDiag($"FocusPasteAndSubmitCloudDownloadAsync exhausting 6 attempts without confirmed modal close (hadTextarea={hadTextareaInitially}); sending Ctrl+Enter fallback.");
         BackgroundSendCtrlEnter(hwnd);
         KeepPikPakInBackground(hwnd, previousForeground);
-        return false;
+        return (false, "已后台填入磁链，但未检测到 PikPak 确认下载按钮，请手动点击下载");
     }
 
     public static bool IsBatchCollectionTask(DownloadTaskItem? task)
@@ -2274,7 +2962,10 @@ public static class PikPakService
         "清空", "清空记录", "清除记录", "清除已完成", "删除记录",
         "打开文件夹", "打开下载目录", "打开文件位置", "打开所在文件夹",
         "按时间", "按名称", "排序", "传输列表", "下载管理", "下载列表",
-        "设置", "最近保存", "全部文件", "回收站", "云下载", "Premium"
+        "设置", "最近保存", "全部文件", "回收站", "云下载", "Premium",
+        "PikPak 云盘", "帮助中心", "兑换码", "avatar", "我的分享",
+        "播放历史", "已加星标", "引荐奖励计划", "引荐奖励计划 activity",
+        "云盘", "我的文件", "离线下载"
     };
 
     private static bool IsDownloadQueueEmptyMarker(string text) =>
@@ -2374,7 +3065,8 @@ public static class PikPakService
                 if (DownloadQueueChromeLabels.Contains(text)) continue;
                 if (text.StartsWith("全部", StringComparison.Ordinal)) continue;
                 if (text.StartsWith("最大并行", StringComparison.OrdinalIgnoreCase) ||
-                    text.StartsWith("Max concurrent", StringComparison.OrdinalIgnoreCase)) continue;
+                    text.StartsWith("Max concurrent", StringComparison.OrdinalIgnoreCase) ||
+                    text.Contains("引荐奖励计划", StringComparison.OrdinalIgnoreCase)) continue;
 
                 if (Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB)/s", RegexOptions.IgnoreCase) ||
                     Regex.IsMatch(text, @"\d+(?:\.\d+)?\s*%") ||
@@ -2823,6 +3515,26 @@ public static class PikPakService
         GetWindowRect(hwnd, out var winRect);
         var scale = GetDpiScale(hwnd);
 
+        if (!forceRefresh)
+        {
+            var fastBreadcrumb = FindUiaElementByName(
+                hwnd,
+                new[] { folderName },
+                (el, r) =>
+                {
+                    var nm = (el.Current.Name ?? "").Trim();
+                    return string.Equals(nm, folderName, StringComparison.OrdinalIgnoreCase) &&
+                           r.Left >= winRect.Left + 180 * scale &&
+                           r.Top >= winRect.Top + 60 * scale &&
+                           r.Top < winRect.Top + 150 * scale;
+                });
+            if (fastBreadcrumb != null)
+            {
+                LogDiag($"Already inside cloud folder '全部文件/{folderName}' (fast breadcrumb check, forceRefresh=False).");
+                return true;
+            }
+        }
+
         if (forceRefresh)
         {
             var recentBtn = FindUiaElementByName(
@@ -2847,49 +3559,138 @@ public static class PikPakService
             await Task.Delay(950, ct).ConfigureAwait(false);
         }
 
-        AutomationElement? folderEl = null;
-        for (var poll = 0; poll < 10 && folderEl == null; poll++)
-        {
-            ct.ThrowIfCancellationRequested();
-            GetWindowRect(hwnd, out winRect);
-            folderEl = FindUiaElementByName(
+        AutomationElement? FindGridFolderEl(RECT wr) =>
+            FindUiaElementByName(
                 hwnd,
                 new[] { folderName },
                 (el, r) =>
                 {
                     var nm = (el.Current.Name ?? "").Trim();
                     return string.Equals(nm, folderName, StringComparison.OrdinalIgnoreCase) &&
-                           r.Left >= winRect.Left + 185 * scale &&
-                           r.Top >= winRect.Top + 145 * scale;
+                           r.Left >= wr.Left + 185 * scale &&
+                           r.Top >= wr.Top + 145 * scale;
                 });
 
-            if (folderEl == null && poll == 4)
+        AutomationElement? folderEl = null;
+        for (var poll = 0; poll < 12 && folderEl == null; poll++)
+        {
+            ct.ThrowIfCancellationRequested();
+            GetWindowRect(hwnd, out winRect);
+            folderEl = FindGridFolderEl(winRect);
+
+            if (folderEl == null && (poll == 4 || poll == 7))
             {
                 var retryAllFiles = FindUiaElementByName(
                     hwnd,
                     new[] { "全部文件", "All Files" },
                     (el, r) => r.Left < winRect.Left + 240 * scale);
-                if (retryAllFiles != null && InvokeOrClickElement(hwnd, retryAllFiles))
+                if (retryAllFiles != null)
                 {
+                    var invoked = TryInvokeUiaElement(retryAllFiles);
+                    if (!invoked)
+                    {
+                        _ = InvokeOrClickElement(hwnd, retryAllFiles);
+                    }
+                    else
+                    {
+                        await Task.Delay(200, ct).ConfigureAwait(false);
+                        _ = InvokeOrClickElement(hwnd, retryAllFiles);
+                    }
                     KeepPikPakInBackground(hwnd, previousForeground);
-                    LogDiag($"Re-clicked '全部文件' while waiting for folder '{folderName}'.");
+                    LogDiag($"Re-clicked '全部文件' silently while waiting for folder '{folderName}' (poll={poll + 1}, invoked={invoked}).");
                     await Task.Delay(950, ct).ConfigureAwait(false);
                     continue;
                 }
             }
 
-            if (folderEl == null && poll < 9)
+            if (folderEl == null && poll < 11)
             {
                 await Task.Delay(450, ct).ConfigureAwait(false);
             }
         }
 
-        if (folderEl != null && InvokeOrClickElement(hwnd, folderEl, doubleClick: true))
+        if (folderEl != null)
         {
-            KeepPikPakInBackground(hwnd, previousForeground);
-            LogDiag($"Navigated to cloud folder '全部文件/{folderName}' (forceRefresh={forceRefresh}).");
-            await Task.Delay(1200, ct).ConfigureAwait(false);
-            return true;
+            Rect origRect = Rect.Empty;
+            try { origRect = folderEl.Current.BoundingRectangle; } catch { origRect = Rect.Empty; }
+
+            bool IsInsideTargetFolder(RECT wr)
+            {
+                var crumb = FindUiaElementByName(
+                    hwnd,
+                    new[] { folderName },
+                    (el, r) =>
+                    {
+                        var nm = (el.Current.Name ?? "").Trim();
+                        return string.Equals(nm, folderName, StringComparison.OrdinalIgnoreCase) &&
+                               r.Left >= wr.Left + 180 * scale &&
+                               r.Top >= wr.Top + 60 * scale &&
+                               r.Top < wr.Top + 150 * scale;
+                    });
+                if (crumb != null) return true;
+
+                var stillGrid = FindGridFolderEl(wr);
+                if (stillGrid == null) return true;
+
+                if (!origRect.IsEmpty)
+                {
+                    try
+                    {
+                        var afterRect = stillGrid.Current.BoundingRectangle;
+                        if (Math.Abs(afterRect.Left - origRect.Left) > 18 * scale ||
+                            Math.Abs(afterRect.Top - origRect.Top) > 18 * scale)
+                        {
+                            return true;
+                        }
+                        return false;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+                return false;
+            }
+
+            var curFolderEl = folderEl;
+            for (var enterAttempt = 0; enterAttempt < 3 && curFolderEl != null; enterAttempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (enterAttempt == 0)
+                {
+                    InvokeOrClickElement(hwnd, curFolderEl, doubleClick: true);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                }
+                else if (enterAttempt == 1)
+                {
+                    InvokeOrClickElement(hwnd, curFolderEl, doubleClick: true);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                    await Task.Delay(150, ct).ConfigureAwait(false);
+                    BackgroundSendKey(hwnd, VK_RETURN, 0x1C);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                }
+                else
+                {
+                    LogDiag($"Double-click attempt 1-2 did not enter '{folderName}'; trying silent select + Enter.");
+                    _ = InvokeOrClickElement(hwnd, curFolderEl, doubleClick: false);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                    await Task.Delay(200, ct).ConfigureAwait(false);
+                    BackgroundSendKey(hwnd, VK_RETURN, 0x1C);
+                    KeepPikPakInBackground(hwnd, previousForeground);
+                }
+                await Task.Delay(950, ct).ConfigureAwait(false);
+
+                GetWindowRect(hwnd, out winRect);
+                if (IsInsideTargetFolder(winRect))
+                {
+                    LogDiag($"Navigated to cloud folder '全部文件/{folderName}' (forceRefresh={forceRefresh}, verified=True, attempt={enterAttempt + 1}).");
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    return true;
+                }
+
+                LogDiag($"Double-click attempt {enterAttempt + 1} did not enter '{folderName}'; retrying...");
+                curFolderEl = FindGridFolderEl(winRect);
+            }
         }
 
         // Check whether PikPak is already inside the target folder (breadcrumb visible in top header band)
@@ -2997,6 +3798,113 @@ public static class PikPakService
         return true;
     }
 
+    private static async Task<bool> WaitForCloudSavesCompleteAsync(
+        IntPtr hwnd,
+        List<DownloadTaskItem> tasks,
+        HashSet<string>? beforeRecentNames,
+        DateTime submitStartTime,
+        string? cloudFolderName,
+        bool beforeSnapshotInTargetFolder,
+        IntPtr previousForeground,
+        Action<string> onGlobalStatus,
+        Action<DownloadTaskItem, string, double, string> onTaskUpdate,
+        CancellationToken ct)
+    {
+        var normalizedFolder = NormalizeCloudFolderName(cloudFolderName);
+        var hasBatchTasks = tasks.Any(IsBatchCollectionTask);
+        var expectedCount = tasks.Count;
+        var maxWaitSec = (double)Math.Clamp(tasks.Count * 8, 35, 120);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var consecutiveStablePolls = 0;
+        var lastSignature = "";
+        var lastFreshCount = 0;
+        var inTargetFolder = false;
+
+        for (var poll = 0; poll < 60; poll++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (poll == 0 || lastFreshCount < expectedCount || poll % 2 == 0)
+            {
+                inTargetFolder = await NavigateToCloudFolderViewAsync(hwnd, normalizedFolder, forceRefresh: true, previousForeground, ct).ConfigureAwait(false);
+            }
+
+            GetWindowRect(hwnd, out var winRect);
+            var scale = GetDpiScale(hwnd);
+            var now = DateTime.Now;
+            var (contentEls, allTimestampEls, _) =
+                ScanRecentViewElements(hwnd, winRect, scale, submitStartTime, now, excludeFolderName: normalizedFolder);
+
+            var canUseBefore = beforeRecentNames != null &&
+                               (beforeRecentNames.Count > 0 || (inTargetFolder && beforeSnapshotInTargetFolder));
+
+            var freshDistinct = new Dictionary<string, (int Qx, int Qy)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var c in contentEls)
+            {
+                var key = (c.Name ?? "").Trim();
+                if (string.IsNullOrEmpty(key) || IsForbiddenDownloadLabel(key)) continue;
+                if (freshDistinct.ContainsKey(key)) continue;
+
+                var adj = FindAdjacentTimestampName(c.Rect, allTimestampEls, scale);
+                bool isFresh;
+                if (!string.IsNullOrEmpty(adj))
+                {
+                    isFresh = IsSavedAtOrAfter(adj, submitStartTime, now);
+                }
+                else
+                {
+                    isFresh = canUseBefore && !beforeRecentNames!.Contains(key);
+                }
+
+                if (isFresh)
+                {
+                    var cx = c.Rect.Left + c.Rect.Width / 2.0;
+                    var cy = c.Rect.Top + c.Rect.Height / 2.0;
+                    freshDistinct[key] = ((int)Math.Round(cx / 40.0), (int)Math.Round(cy / 40.0));
+                }
+            }
+
+            lastFreshCount = freshDistinct.Count;
+            var signature = string.Join("|", freshDistinct
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => $"{kv.Key}@{kv.Value.Qx},{kv.Value.Qy}"));
+
+            if (lastFreshCount > 0 && string.Equals(signature, lastSignature, StringComparison.Ordinal))
+            {
+                consecutiveStablePolls++;
+            }
+            else
+            {
+                consecutiveStablePolls = 0;
+                lastSignature = signature;
+            }
+
+            var (ready, reason) = EvaluateCloudSaveReadiness(
+                lastFreshCount,
+                expectedCount,
+                hasBatchTasks,
+                consecutiveStablePolls,
+                sw.Elapsed.TotalSeconds,
+                maxWaitSec);
+
+            var viewLabel = inTargetFolder ? normalizedFolder : "最近保存";
+            LogDiag($"Cloud save poll #{poll + 1} ({viewLabel}) at {sw.Elapsed.TotalSeconds:F1}s: fresh={lastFreshCount}/{expectedCount}, stable={consecutiveStablePolls}, ready={ready} ({reason}).");
+            onGlobalStatus($"正在等待云盘保存完成：{reason}...");
+            foreach (var t in tasks)
+            {
+                onTaskUpdate(t, reason, 70, "");
+            }
+
+            if (ready)
+            {
+                return inTargetFolder;
+            }
+
+            await Task.Delay(2500, ct).ConfigureAwait(false);
+        }
+
+        return inTargetFolder;
+    }
+
     private static async Task<List<(DownloadTaskItem Task, string MatchedLabel)>> LocateInMyPackAndDownloadAsync(
         IntPtr hwnd,
         List<DownloadTaskItem> tasks,
@@ -3006,7 +3914,8 @@ public static class PikPakService
         IntPtr previousForeground,
         Action<DownloadTaskItem, string, double, string> onTaskUpdate,
         CancellationToken ct,
-        bool beforeSnapshotInTargetFolder = false)
+        bool beforeSnapshotInTargetFolder = false,
+        bool skipInitialRefresh = false)
     {
         GetWindowRect(hwnd, out var winRect);
         var scale = GetDpiScale(hwnd);
@@ -3018,11 +3927,36 @@ public static class PikPakService
         var batchTriggeredCounts = new Dictionary<DownloadTaskItem, int>();
         var sawConfirmDialog = false;
 
-        for (var round = 0; round < 6 && pending.Count > 0; round++)
+        bool IsBreadcrumbInNormalizedFolder(RECT wr)
+        {
+            if (string.IsNullOrEmpty(normalizedFolder)) return false;
+            return FindUiaElementByName(
+                hwnd,
+                new[] { normalizedFolder },
+                (el, r) =>
+                {
+                    var nm = (el.Current.Name ?? "").Trim();
+                    return string.Equals(nm, normalizedFolder, StringComparison.OrdinalIgnoreCase) &&
+                           r.Left >= wr.Left + 180 * scale &&
+                           r.Top >= wr.Top + 60 * scale &&
+                           r.Top < wr.Top + 150 * scale;
+                }) != null;
+        }
+
+        for (var round = 0; round < 10 && pending.Count > 0; round++)
         {
             ct.ThrowIfCancellationRequested();
             var clickedCoordsThisRound = new List<(int X, int Y)>();
-            var inTargetFolder = await NavigateToCloudFolderViewAsync(hwnd, normalizedFolder, forceRefresh: true, previousForeground, ct).ConfigureAwait(false);
+            bool inTargetFolder;
+            if (round == 0 && skipInitialRefresh)
+            {
+                GetWindowRect(hwnd, out winRect);
+                inTargetFolder = IsBreadcrumbInNormalizedFolder(winRect);
+            }
+            else
+            {
+                inTargetFolder = await NavigateToCloudFolderViewAsync(hwnd, normalizedFolder, forceRefresh: true, previousForeground, ct).ConfigureAwait(false);
+            }
             var viewLabel = inTargetFolder ? normalizedFolder : "最近保存";
 
             GetWindowRect(hwnd, out winRect);
@@ -3036,9 +3970,29 @@ public static class PikPakService
                 (!string.IsNullOrWhiteSpace(label) && clickedLabels.Contains(label.Trim())) ||
                 clickedCoordsThisRound.Any(p => Math.Abs(p.X - cx) <= 24 * scale && Math.Abs(p.Y - cy) <= 24 * scale);
 
+            (int TargetX, int TargetY)? ResolveLiveCardCoordinates(string matchedLabel, DateTime scanNow)
+            {
+                var key = (matchedLabel ?? "").Trim();
+                if (string.IsNullOrEmpty(key) || clickedLabels.Contains(key))
+                {
+                    return null;
+                }
+                GetWindowRect(hwnd, out var curWr);
+                var (liveEls, _, _) = ScanRecentViewElements(hwnd, curWr, scale, submitStartTime, scanNow, excludeFolderName: normalizedFolder);
+                var match = liveEls.FirstOrDefault(e => string.Equals(e.Name.Trim(), key, StringComparison.OrdinalIgnoreCase));
+                if (match.El == null)
+                {
+                    return null;
+                }
+                return (
+                    (int)Math.Round(match.Rect.Left + match.Rect.Width / 2.0),
+                    (int)Math.Round(match.Rect.Top + match.Rect.Height / 2.0));
+            }
+
             List<(int TargetX, int TargetY, string MatchedLabel, string TierTag)> FindCandidateCardsForTask(
                 DownloadTaskItem task,
                 bool isBatch,
+                bool allowFallbackTiers,
                 List<(AutomationElement El, string Name, Rect Rect)> scanContentEls,
                 List<(AutomationElement El, string Name, Rect Rect)> scanAllTs,
                 List<(AutomationElement El, string Name, Rect Rect)> scanRecentTs,
@@ -3069,6 +4023,16 @@ public static class PikPakService
                     return true;
                 }
 
+                bool IsClaimedByOtherOrConflictingEpisode(string label)
+                {
+                    if (!isBatch)
+                    {
+                        if (HasConflictingEpisodeNumber(label, task)) return true;
+                        if (pending.Any(other => other != task && MatchesPikPakItemName(label, other))) return true;
+                    }
+                    return false;
+                }
+
                 // Tier 1: Direct title/folder token match strictly filtered by submitStartTime + beforeRecentNames
                 foreach (var c in scanContentEls)
                 {
@@ -3084,6 +4048,11 @@ public static class PikPakService
                     }
                 }
 
+                if (!allowFallbackTiers)
+                {
+                    return candidates;
+                }
+
                 // Tier 2: Newly appeared items compared to beforeRecentNames snapshot (works even when target folder started empty!)
                 var canUseBeforeSnapshot = beforeRecentNames != null &&
                                            (beforeRecentNames.Count > 0 || (inTargetFolder && beforeSnapshotInTargetFolder));
@@ -3092,6 +4061,7 @@ public static class PikPakService
                     foreach (var c in scanContentEls)
                     {
                         if (beforeRecentNames!.Contains(c.Name)) continue;
+                        if (IsClaimedByOtherOrConflictingEpisode(c.Name)) continue;
                         if (tasks.Count > 1 && !MatchesPikPakItemName(c.Name, task) && candidates.Count > 0) continue;
                         var x = (int)Math.Round(c.Rect.Left + c.Rect.Width / 2.0);
                         var y = (int)Math.Round(c.Rect.Top + c.Rect.Height / 2.0);
@@ -3119,6 +4089,10 @@ public static class PikPakService
                                 if (dy < -10 * scale || dy > 65 * scale) return false;
                                 if (!horizOverlap && dx > 140 * scale) return false;
                                 if (beforeRecentNames != null && beforeRecentNames.Contains(f.Name) && !MatchesPikPakItemName(f.Name, task))
+                                {
+                                    return false;
+                                }
+                                if (IsClaimedByOtherOrConflictingEpisode(f.Name))
                                 {
                                     return false;
                                 }
@@ -3202,26 +4176,63 @@ public static class PikPakService
                 return false;
             }
 
-            foreach (var task in pending.ToList())
+            // Single-episode Pass 1: Tier-1 strict title + episode match ONLY, resolving live card coordinates right before clicking
+            foreach (var task in pending.Where(t => !IsBatchCollectionTask(t)).ToList())
             {
                 ct.ThrowIfCancellationRequested();
-                var isBatch = IsBatchCollectionTask(task);
+                var singleCandidates = FindCandidateCardsForTask(task, false, allowFallbackTiers: false, contentEls, allTimestampEls, recentTimestampEls, now);
+                if (singleCandidates.Count == 0) continue;
 
-                if (!isBatch)
+                var hit = singleCandidates[0];
+                var liveCoords = ResolveLiveCardCoordinates(hit.MatchedLabel, DateTime.Now);
+                var clickX = liveCoords?.TargetX ?? hit.TargetX;
+                var clickY = liveCoords?.TargetY ?? hit.TargetY;
+                if (IsAlreadyClicked(clickX, clickY, hit.MatchedLabel)) continue;
+
+                LogDiag($"{hit.TierTag} fresh match: '{hit.MatchedLabel}' at ({clickX},{clickY})");
+                if (await TriggerContextDownloadAsync(clickX, clickY, hit.MatchedLabel).ConfigureAwait(false))
                 {
-                    var singleCandidates = FindCandidateCardsForTask(task, false, contentEls, allTimestampEls, recentTimestampEls, now);
-                    if (singleCandidates.Count == 0) continue;
-
-                    var hit = singleCandidates[0];
-                    LogDiag($"{hit.TierTag} fresh match: '{hit.MatchedLabel}' at ({hit.TargetX},{hit.TargetY})");
-                    if (await TriggerContextDownloadAsync(hit.TargetX, hit.TargetY, hit.MatchedLabel).ConfigureAwait(false))
-                    {
-                        pending.Remove(task);
-                        triggeredItems.Add((task, hit.MatchedLabel.Trim()));
-                        onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位「{hit.MatchedLabel}」并后台点击下载");
-                    }
-                    continue;
+                    pending.Remove(task);
+                    triggeredItems.Add((task, hit.MatchedLabel.Trim()));
+                    onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位「{hit.MatchedLabel}」并后台点击下载");
                 }
+            }
+
+            // Refresh scan before Pass 2 / batch so newly shifted card positions are reflected
+            if (pending.Count > 0)
+            {
+                GetWindowRect(hwnd, out winRect);
+                now = DateTime.Now;
+                (contentEls, allTimestampEls, recentTimestampEls) =
+                    ScanRecentViewElements(hwnd, winRect, scale, submitStartTime, now, excludeFolderName: normalizedFolder);
+            }
+
+            // Single-episode Pass 2: Tier-2 / Tier-3 fallback ONLY for remaining unmatched tasks (blocked from stealing other episodes)
+            foreach (var task in pending.Where(t => !IsBatchCollectionTask(t)).ToList())
+            {
+                ct.ThrowIfCancellationRequested();
+                var fallbackCandidates = FindCandidateCardsForTask(task, false, allowFallbackTiers: true, contentEls, allTimestampEls, recentTimestampEls, now);
+                if (fallbackCandidates.Count == 0) continue;
+
+                var hit = fallbackCandidates[0];
+                var liveCoords = ResolveLiveCardCoordinates(hit.MatchedLabel, DateTime.Now);
+                var clickX = liveCoords?.TargetX ?? hit.TargetX;
+                var clickY = liveCoords?.TargetY ?? hit.TargetY;
+                if (IsAlreadyClicked(clickX, clickY, hit.MatchedLabel)) continue;
+
+                LogDiag($"{hit.TierTag} fallback match: '{hit.MatchedLabel}' at ({clickX},{clickY})");
+                if (await TriggerContextDownloadAsync(clickX, clickY, hit.MatchedLabel).ConfigureAwait(false))
+                {
+                    pending.Remove(task);
+                    triggeredItems.Add((task, hit.MatchedLabel.Trim()));
+                    onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位「{hit.MatchedLabel}」并后台点击下载");
+                }
+            }
+
+            // Batch/collection tasks: folder-first or loose episode files with live coordinate resolution
+            foreach (var task in pending.Where(t => IsBatchCollectionTask(t)).ToList())
+            {
+                ct.ThrowIfCancellationRequested();
 
                 // Batch/collection handling: prefer clicking the wrapper folder once if present; otherwise download all loose episode files
                 var scanEls = contentEls;
@@ -3233,7 +4244,7 @@ public static class PikPakService
 
                 for (var scrollPass = 0; scrollPass < 6; scrollPass++)
                 {
-                    var batchCandidates = FindCandidateCardsForTask(task, true, scanEls, scanAll, scanRecent, scanTime);
+                    var batchCandidates = FindCandidateCardsForTask(task, true, allowFallbackTiers: true, scanEls, scanAll, scanRecent, scanTime);
                     if (batchCandidates.Count == 0) break;
 
                     // Folder-first: when saving a collection creates a wrapper folder, 1 click on the folder downloads the whole collection
@@ -3246,15 +4257,21 @@ public static class PikPakService
                     if (folderCandidates.Count > 0 && batchTriggeredCounts.GetValueOrDefault(task, 0) == 0)
                     {
                         var folderHit = folderCandidates[0];
-                        LogDiag($"Batch folder-first {folderHit.TierTag} match: '{folderHit.MatchedLabel}' at ({folderHit.TargetX},{folderHit.TargetY})");
-                        if (await TriggerContextDownloadAsync(folderHit.TargetX, folderHit.TargetY, folderHit.MatchedLabel).ConfigureAwait(false))
+                        var liveFolder = ResolveLiveCardCoordinates(folderHit.MatchedLabel, DateTime.Now);
+                        var folderX = liveFolder?.TargetX ?? folderHit.TargetX;
+                        var folderY = liveFolder?.TargetY ?? folderHit.TargetY;
+                        if (!IsAlreadyClicked(folderX, folderY, folderHit.MatchedLabel))
                         {
-                            batchTriggeredCounts[task] = 1;
-                            triggeredItems.Add((task, folderHit.MatchedLabel.Trim()));
-                            clickedFolderThisTask = true;
-                            batchClicksThisRound++;
-                            pending.Remove(task);
-                            onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位合集文件夹「{folderHit.MatchedLabel}」并后台点击下载");
+                            LogDiag($"Batch folder-first {folderHit.TierTag} match: '{folderHit.MatchedLabel}' at ({folderX},{folderY})");
+                            if (await TriggerContextDownloadAsync(folderX, folderY, folderHit.MatchedLabel).ConfigureAwait(false))
+                            {
+                                batchTriggeredCounts[task] = 1;
+                                triggeredItems.Add((task, folderHit.MatchedLabel.Trim()));
+                                clickedFolderThisTask = true;
+                                batchClicksThisRound++;
+                                pending.Remove(task);
+                                onTaskUpdate(task, "已触发下载到设备", 100, $"已在「{viewLabel}」定位合集文件夹「{folderHit.MatchedLabel}」并后台点击下载");
+                            }
                         }
                         break;
                     }
@@ -3265,8 +4282,13 @@ public static class PikPakService
                         ct.ThrowIfCancellationRequested();
                         if (triggeredItems.Count(t => t.Task == task) >= 60) break;
 
-                        LogDiag($"Batch loose-file {hit.TierTag} match: '{hit.MatchedLabel}' at ({hit.TargetX},{hit.TargetY})");
-                        if (await TriggerContextDownloadAsync(hit.TargetX, hit.TargetY, hit.MatchedLabel).ConfigureAwait(false))
+                        var liveHit = ResolveLiveCardCoordinates(hit.MatchedLabel, DateTime.Now);
+                        var hitX = liveHit?.TargetX ?? hit.TargetX;
+                        var hitY = liveHit?.TargetY ?? hit.TargetY;
+                        if (IsAlreadyClicked(hitX, hitY, hit.MatchedLabel)) continue;
+
+                        LogDiag($"Batch loose-file {hit.TierTag} match: '{hit.MatchedLabel}' at ({hitX},{hitY})");
+                        if (await TriggerContextDownloadAsync(hitX, hitY, hit.MatchedLabel).ConfigureAwait(false))
                         {
                             passClicks++;
                             batchClicksThisRound++;
@@ -3304,7 +4326,7 @@ public static class PikPakService
                         var checkTime = DateTime.Now;
                         var (checkEls, checkAllTs, checkRecentTs) = ScanRecentViewElements(
                             hwnd, winRect, scale, submitStartTime, checkTime, excludeFolderName: normalizedFolder);
-                        var more = FindCandidateCardsForTask(task, true, checkEls, checkAllTs, checkRecentTs, checkTime);
+                        var more = FindCandidateCardsForTask(task, true, allowFallbackTiers: true, checkEls, checkAllTs, checkRecentTs, checkTime);
                         if (more.Count == 0)
                         {
                             pending.Remove(task);
@@ -3319,9 +4341,9 @@ public static class PikPakService
                 }
             }
 
-            if (pending.Count > 0 && round < 5)
+            if (pending.Count > 0 && round < 9)
             {
-                await Task.Delay(3000, ct).ConfigureAwait(false);
+                await Task.Delay(3500, ct).ConfigureAwait(false);
             }
         }
 
@@ -3353,7 +4375,7 @@ public static class PikPakService
             new[] { "取消", "Cancel" },
             (el, r) => el.Current.ControlType == ControlType.Button && r.Left >= winRect.Left + 180 * scale);
 
-        if (cancelBtn == null || !InvokeOrClickElement(hwnd, cancelBtn))
+        if (cancelBtn == null || (!TryInvokeUiaElement(cancelBtn) && !InvokeOrClickElement(hwnd, cancelBtn)))
         {
             BackgroundSendKey(hwnd, VK_ESCAPE, 0x01);
         }
@@ -3693,10 +4715,10 @@ public static class PikPakService
                 return false;
             }
             var adjTs = FindAdjacentTimestampName(c.Rect, allTs, scale);
-            return string.IsNullOrEmpty(adjTs) || IsSavedAtOrAfter(adjTs, submitStartTime, now);
+            return string.IsNullOrEmpty(adjTs) || IsSavedAtOrAfter(adjTs, submitStartTime, now.AddMinutes(2));
         }
 
-        for (var round = 0; round < 6 && pending.Count > 0; round++)
+        for (var round = 0; round < 10 && pending.Count > 0; round++)
         {
             ct.ThrowIfCancellationRequested();
             var inFolder = await NavigateToCloudFolderViewAsync(hwnd, normalizedFolder, forceRefresh: true, previousForeground, ct).ConfigureAwait(false);
@@ -3786,7 +4808,8 @@ public static class PikPakService
                 var targetCard = contentEls.FirstOrDefault(c => MatchesExactCard(c, current.MatchedLabel, allTimestampEls, now));
                 if (targetCard.El == null)
                 {
-                    LogDiag($"Cleanup round {round + 1}: exact item '{current.MatchedLabel}' not currently visible in {viewLabel}.");
+                    var sample = string.Join(" | ", contentEls.Select(c => c.Name).Distinct(StringComparer.OrdinalIgnoreCase).Take(6));
+                    LogDiag($"Cleanup round {round + 1}: exact item '{current.MatchedLabel}' not currently visible in {viewLabel} (scanned={contentEls.Count}, sample=[{sample}]).");
                     skippedThisRound.Add(current.MatchedLabel);
                     continue;
                 }
@@ -3934,7 +4957,7 @@ public static class PikPakService
             onGlobalStatus("正在后台连接 PikPak...");
             foreach (var t in tasks) onTaskUpdate(t, "正在后台打开云下载...", 20, "");
 
-            var hwnd = await EnsurePikPakRunningAsync(exePath, ct).ConfigureAwait(false);
+            var (hwnd, _) = await EnsurePikPakRunningAsync(exePath, previousForeground, ct).ConfigureAwait(false);
             if (hwnd == IntPtr.Zero)
             {
                 return (false, 0, false, "未能找到 PikPak 窗口，请确认客户端已正常启动");
@@ -3958,14 +4981,17 @@ public static class PikPakService
             await ClickSidebarCloudDownloadAsync(hwnd, previousForeground, ct).ConfigureAwait(false);
             foreach (var t in tasks) onTaskUpdate(t, "正在后台提交云下载...", 40, "");
 
-            var submitted = await FocusPasteAndSubmitCloudDownloadAsync(hwnd, magnetPayload, cfg, previousForeground, ct).ConfigureAwait(false);
+            var (submitted, submitFailureReason) = await FocusPasteAndSubmitCloudDownloadAsync(hwnd, magnetPayload, cfg, previousForeground, ct).ConfigureAwait(false);
             if (!submitted)
             {
+                var failMsg = string.IsNullOrWhiteSpace(submitFailureReason)
+                    ? "已后台填入磁链，但未检测到 PikPak 确认下载按钮，请手动点击下载"
+                    : submitFailureReason;
                 foreach (var t in tasks)
                 {
-                    onTaskUpdate(t, "待手动确认", 50, "已后台填入磁链到云下载框，未检测到确认按钮，请在 PikPak 中手动点击下载");
+                    onTaskUpdate(t, "待手动确认", 50, failMsg);
                 }
-                return (false, 0, false, "已后台填入磁链，但未检测到 PikPak 确认下载按钮，请手动点击下载");
+                return (false, 0, false, failMsg);
             }
 
             foreach (var t in tasks) onTaskUpdate(t, "已提交云下载", 60, "已通过后台云下载提交");
@@ -3994,8 +5020,31 @@ public static class PikPakService
             }
 
             var folderDesc = !string.IsNullOrEmpty(cloudFolder) ? $"文件夹「{cloudFolder}」" : "最近保存";
+            onGlobalStatus($"正在等待云盘保存完成并稳定 ({folderDesc})...");
+            var cloudReadyInTargetFolder = await WaitForCloudSavesCompleteAsync(
+                hwnd,
+                tasks,
+                beforeRecentNames,
+                submitStartTime,
+                cloudFolder,
+                beforeSnapshotInTargetFolder,
+                previousForeground,
+                onGlobalStatus,
+                onTaskUpdate,
+                ct).ConfigureAwait(false);
+
             onGlobalStatus($"正在后台从{folderDesc}触发下载...");
-            var triggeredItems = await LocateInMyPackAndDownloadAsync(hwnd, tasks, beforeRecentNames, submitStartTime, cloudFolder, previousForeground, onTaskUpdate, ct, beforeSnapshotInTargetFolder).ConfigureAwait(false);
+            var triggeredItems = await LocateInMyPackAndDownloadAsync(
+                hwnd,
+                tasks,
+                beforeRecentNames,
+                submitStartTime,
+                cloudFolder,
+                previousForeground,
+                onTaskUpdate,
+                ct,
+                beforeSnapshotInTargetFolder,
+                skipInitialRefresh: cloudReadyInTargetFolder).ConfigureAwait(false);
             var deviceCount = triggeredItems.Count;
             if (cfg.PikPakCleanupCloudAfterDownload && deviceCount > 0)
             {

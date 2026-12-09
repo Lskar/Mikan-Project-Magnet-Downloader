@@ -439,6 +439,8 @@ void AssertThrows<TEx>(Action action, string label) where TEx : Exception
         AssertTrue(!PikPakService.IsSavedAtOrAfter("3.8 GB  2026-11-28 20:00", submitDt, evalNow), "Blocks item saved 1 min BEFORE submit");
         AssertTrue(PikPakService.IsSavedAtOrAfter("刚刚", submitDt, evalNow), "Allows 刚刚");
         AssertTrue(!PikPakService.IsSavedAtOrAfter("2分钟前", submitDt, evalNow), "Blocks 2分钟前 when elapsed is 25s");
+        AssertTrue(PikPakService.IsSavedAtOrAfter("1小时前", submitDt, submitDt.AddMinutes(65)), "Allows 1小时前 after 65 min download");
+        AssertTrue(!PikPakService.IsSavedAtOrAfter("2小时前", submitDt, submitDt.AddMinutes(20)), "Blocks 2小时前 after 20 min elapsed");
         AssertTrue(!PikPakService.IsSavedAtOrAfter("2026-10-27 10:22", submitDt, evalNow), "Blocks old item");
 
         // Context-menu download label guard tests (never click modal checkboxes like 无需确认直接下载)
@@ -538,6 +540,10 @@ void AssertThrows<TEx>(Action action, string label) where TEx : Exception
             PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "已完成", "全部暂停", "全部开始", "最大并行: 5", "暂无下载中的任务" }).State,
             "idle",
             "Idle when real PikPak empty notice '暂无下载中的任务' is shown");
+        AssertEq(
+            PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中", "PikPak 云盘", "帮助中心", "兑换码", "avatar", "我的分享", "播放历史", "已加星标", "引荐奖励计划 activity", "暂无下载中的任务" }).State,
+            "idle",
+            "Idle when left-sidebar chrome labels appear alongside '暂无下载中的任务'");
         AssertEq(
             PikPakService.EvaluateDeviceDownloadQueueState(new[] { "PC 上的下载", "下载中 1", "32.9 MB/s", "高速下载中...", "最大并行: 5", "[LoliHouse] Nozomanu [01-12]", "0 / 12" }).State,
             "active",
@@ -816,6 +822,69 @@ void AssertThrows<TEx>(Action action, string label) where TEx : Exception
             $"{themeFileName} BentoNeutralBgBrush differs from BgBrush");
     }
     Console.WriteLine("[PASS] LightTheme & DarkTheme selected-row stripes & input contrast brushes");
+}
+
+// 7. PikPak window candidate scoring & safe startup dismiss label tests
+{
+    var mainScore = PikPakService.ScorePikPakWindowCandidate("Chrome_WidgetWin_1", "PikPak", 1400, 900, hasVisibleRenderWidget: true);
+    var helperScore = PikPakService.ScorePikPakWindowCandidate("Chrome_WidgetWin_1", "", 600, 500, hasVisibleRenderWidget: false);
+    var otherOverlayScore = PikPakService.ScorePikPakWindowCandidate("Static", "PikPak Helper", 500, 400, hasVisibleRenderWidget: true);
+    var hiddenRwScore = PikPakService.ScorePikPakWindowCandidate("Chrome_WidgetWin_1", "PikPak", 1400, 900, hasVisibleRenderWidget: false);
+    AssertTrue(mainScore > helperScore, "PikPak main window beats untitled helper");
+    AssertTrue(mainScore > otherOverlayScore, "Chrome_WidgetWin_1 PikPak beats non-Chrome window");
+    AssertTrue(mainScore > hiddenRwScore, "Visible render widget window beats hidden render widget");
+
+    foreach (var okLabel in new[] { "我知道了", "以后再说", "跳过", "Got it", "Skip" })
+    {
+        AssertTrue(PikPakService.IsSafeStartupDismissLabel(okLabel), $"Safe startup dismiss label: {okLabel}");
+    }
+    foreach (var badLabel in new string?[] { "关闭", "Close", "取消", "删除", "云下载", "全部文件", "", null })
+    {
+        AssertTrue(!PikPakService.IsSafeStartupDismissLabel(badLabel), $"Unsafe dismiss label rejected: {badLabel ?? "(null)"}");
+    }
+
+    foreach (var title in new[] { "选择文件夹", "Select Folder", "选择保存位置", "选择目标文件夹" })
+    {
+        AssertTrue(PikPakService.IsFolderSelectorTitleText(title), $"FolderSelector title recognized: {title}");
+    }
+    foreach (var nonTitle in new string?[] { "高速云下载", "删除文件吗", "", null })
+    {
+        AssertTrue(!PikPakService.IsFolderSelectorTitleText(nonTitle), $"Non-FolderSelector title rejected: {nonTitle ?? "(null)"}");
+    }
+
+    AssertTrue(!PikPakService.IsConfirmButtonBelowTextarea(534, 720, 1.5), "Reject upper modal element above textarea bottom");
+    AssertTrue(PikPakService.IsConfirmButtonBelowTextarea(818, 720, 1.5), "Accept confirm button below textarea (818)");
+    AssertTrue(PikPakService.IsConfirmButtonBelowTextarea(902, 720, 1.5), "Accept confirm button below textarea (902)");
+    AssertTrue(PikPakService.IsConfirmButtonBelowTextarea(534, 0, 1.5), "Accept when textareaBottom is 0");
+
+    // Cloud save readiness wait tests (Stage 4)
+    AssertTrue(!PikPakService.EvaluateCloudSaveReadiness(6, 9, hasBatchTasks: false, consecutiveStablePolls: 2, elapsedSeconds: 10, maxWaitSeconds: 72).Ready,
+        "Must NOT start downloading when only 6/9 finished at 10s");
+    AssertTrue(!PikPakService.EvaluateCloudSaveReadiness(9, 9, hasBatchTasks: false, consecutiveStablePolls: 1, elapsedSeconds: 15, maxWaitSeconds: 72).Ready,
+        "Needs 2 consecutive stable polls even when 9/9 reached");
+    AssertTrue(PikPakService.EvaluateCloudSaveReadiness(9, 9, hasBatchTasks: false, consecutiveStablePolls: 2, elapsedSeconds: 18, maxWaitSeconds: 72).Ready,
+        "Ready when 9/9 saved and 2 stable polls");
+    AssertTrue(PikPakService.EvaluateCloudSaveReadiness(8, 9, hasBatchTasks: false, consecutiveStablePolls: 2, elapsedSeconds: 75, maxWaitSeconds: 72).Ready,
+        "Graceful partial readiness when elapsed >= maxWait and stable=2");
+    AssertTrue(!PikPakService.EvaluateCloudSaveReadiness(1, 1, hasBatchTasks: true, consecutiveStablePolls: 1, elapsedSeconds: 8, maxWaitSeconds: 35).Ready,
+        "Batch collection requires 2 consecutive stable polls");
+    AssertTrue(PikPakService.EvaluateCloudSaveReadiness(1, 1, hasBatchTasks: true, consecutiveStablePolls: 2, elapsedSeconds: 11, maxWaitSeconds: 35).Ready,
+        "Batch collection ready after 2 consecutive stable polls");
+
+    // Episode conflict guard tests (Stage 5)
+    var ep03Task = new DownloadTaskItem { Title = "[LoliHouse] Juuou Mujin Dandivine - 03 [WebRip 1080p].mkv", EpisodeDisplay = "EP 03" };
+    var ep3Task = new DownloadTaskItem { Title = "[ANi] Test - 03 [1080p].mp4", EpisodeDisplay = "EP 3" };
+    var batchTask = new DownloadTaskItem { Title = "[LoliHouse] Show [01-12 合集]", EpisodeDisplay = "合集" };
+    AssertTrue(PikPakService.HasConflictingEpisodeNumber("[LoliHouse] Juuou Mujin Dandivine - 09 [WebRip 1080p].mkv", ep03Task),
+        "EP 03 must reject episode 09 label");
+    AssertTrue(!PikPakService.HasConflictingEpisodeNumber("[LoliHouse] Juuou Mujin Dandivine - 03 [WebRip 1080p].mkv", ep03Task),
+        "EP 03 allows episode 03 label");
+    AssertTrue(!PikPakService.HasConflictingEpisodeNumber("[ANi] Test - 03 [1080p].mp4", ep3Task),
+        "EP 3 allows zero-padded 03 label");
+    AssertTrue(!PikPakService.HasConflictingEpisodeNumber("[LoliHouse] Juuou Mujin Dandivine - 09 [WebRip 1080p].mkv", batchTask),
+        "Batch collection allows episode 09 label");
+
+    Console.WriteLine("[PASS] PikPak window candidate scoring & safe startup dismiss labels");
 }
 
 Console.WriteLine("ALL C# TESTS PASSED!");
