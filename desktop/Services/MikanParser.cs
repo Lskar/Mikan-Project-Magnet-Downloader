@@ -217,6 +217,26 @@ public static class MikanParser
         return (date.Year, season);
     }
 
+    public static int GetSeasonOrder(string? season) => season?.Trim() switch
+    {
+        "冬" => 0,
+        "春" => 1,
+        "夏" => 2,
+        "秋" => 3,
+        _ => -1
+    };
+
+    public static bool IsLatestOrFutureSeason(int year, string? season, DateTime now)
+    {
+        var (defYear, defSeason) = GetDefaultSeason(now);
+        if (year > defYear) return true;
+        if (year < defYear) return false;
+        return GetSeasonOrder(season) >= GetSeasonOrder(defSeason);
+    }
+
+    public static bool IsHistoricalSeason(int year, string? season, DateTime now) =>
+        !IsLatestOrFutureSeason(year, season, now);
+
     private static BangumiCard? TryParseBangumiListItem(string block, string baseUrl, string seasonLabel = "")
     {
         var idMatch = Regex.Match(block, @"href=""(/Home/Bangumi/(\d+))""", RegexOptions.IgnoreCase);

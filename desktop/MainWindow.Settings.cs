@@ -18,6 +18,7 @@ public partial class MainWindow
 {
     private readonly Dictionary<Border, DispatcherTimer> _inlineFeedbackTimers = new();
     private readonly Dictionary<Border, int> _inlineFeedbackTokens = new();
+    private int _cacheStatsRequestId;
     private void RefreshSettingsDashboard()
     {
         if (SettingsFavCountText == null || SettingsQueueCountText == null) return;
@@ -49,7 +50,20 @@ public partial class MainWindow
             : "当前队列为空 · 查看 PikPak 执行日志";
 
         SettingsHistorySummaryText.Text = $"共 {_config.SearchHistory.Count} 条记录 · 点击清空";
-        SettingsCacheSummaryText.Text = $"已缓存 {_seasonCache.Count} 个季度 · 点击清理";
+        var reqId = ++_cacheStatsRequestId;
+        var diskCache = _mikanService.DiskCache;
+        _ = System.Threading.Tasks.Task.Run(() => diskCache.GetStats()).ContinueWith(t =>
+        {
+            if (t.IsFaulted || t.IsCanceled) return;
+            var cacheStats = t.Result;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (reqId != _cacheStatsRequestId || SettingsCacheSummaryText == null) return;
+                SettingsCacheSummaryText.Text = (cacheStats.SeasonCount > 0 || cacheStats.CoverCount > 0)
+                    ? $"已缓存 {cacheStats.SeasonCount} 季 · {cacheStats.CoverCount} 张海报 ({PosterCacheService.FormatBytes(cacheStats.TotalBytes)})"
+                    : "暂无本地缓存 · 点击清理";
+            }, DispatcherPriority.Background);
+        });
 
         if (SettingsBackupSummaryText != null)
         {
@@ -457,9 +471,11 @@ public partial class MainWindow
     private void ClearSeasonCacheBtn_Click(object sender, RoutedEventArgs e)
     {
         _seasonCache.Clear();
+        _mikanService.ClearCoverMemoryCache();
+        _mikanService.DiskCache.ClearAll();
         _hasLoadedRecommendOnce = false;
         RefreshSettingsDashboard();
-        ShowToast("已清理季度番组内存缓存");
+        ShowToast("已清理全部本地季度与海报缓存");
     }
 
     private void ShowBackupActionFeedback(bool? ok, string message)

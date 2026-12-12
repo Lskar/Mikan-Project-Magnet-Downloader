@@ -749,32 +749,69 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task LoadBangumiCoversAsync(List<BangumiCard> cards, CancellationToken ct)
+    private async Task LoadBangumiCoversAsync(List<BangumiCard> cards, CancellationToken ct, bool forceRefresh = false, bool useDiskCache = true)
     {
-        using var sem = new SemaphoreSlim(4);
-        var tasks = cards.Select(async card =>
+        var pending = new List<BangumiCard>();
+        foreach (var card in cards)
         {
             if (string.IsNullOrWhiteSpace(card.CoverUrl))
             {
                 card.IsCoverLoading = false;
-                return;
+                continue;
             }
+
+            if (!forceRefresh)
+            {
+                var memBmp = _mikanService.TryGetCachedCoverInMemory(card.CoverUrl);
+                if (memBmp != null)
+                {
+                    card.CoverImage = memBmp;
+                    card.IsCoverLoading = false;
+                    continue;
+                }
+            }
+
+            pending.Add(card);
+        }
+
+        if (pending.Count == 0)
+        {
+            if (string.Equals(_currentView, "settings", StringComparison.Ordinal))
+            {
+                RefreshSettingsDashboard();
+            }
+            return;
+        }
+
+        using var sem = new SemaphoreSlim(forceRefresh ? 4 : 3);
+        var tasks = pending.Select(async card =>
+        {
             await sem.WaitAsync(ct);
             try
             {
-                var bmp = await _mikanService.FetchCoverImageAsync(card.CoverUrl, ct);
+                var bmp = await _mikanService.FetchCoverImageAsync(card.CoverUrl, ct, forceRefresh, useDiskCache);
                 if (!ct.IsCancellationRequested)
                 {
                     await Dispatcher.InvokeAsync(() =>
                     {
+                        if (ct.IsCancellationRequested) return;
                         card.CoverImage = bmp;
                         card.IsCoverLoading = false;
-                    });
+                    }, DispatcherPriority.Background);
                 }
             }
             catch
             {
-                // Keep vector placeholder
+                if (!ct.IsCancellationRequested)
+                {
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!ct.IsCancellationRequested)
+                        {
+                            card.IsCoverLoading = false;
+                        }
+                    }, DispatcherPriority.Background);
+                }
             }
             finally
             {
@@ -782,6 +819,11 @@ public partial class MainWindow : Window
             }
         });
         await Task.WhenAll(tasks);
+
+        if (!ct.IsCancellationRequested && string.Equals(_currentView, "settings", StringComparison.Ordinal))
+        {
+            RefreshSettingsDashboard();
+        }
     }
 
     private void SetDetailLoadingState(bool loading, string? message = null)
@@ -2215,18 +2257,43 @@ public partial class MainWindow : Window
         RecommendSeasonTitle.Text = $"{year} {SeasonDisplayName(season)}";
         ShowRecommendStatus("", null);
 
-        if (!forceRefresh && _seasonCache.TryGetValue(cacheKey, out var cachedCards))
+        var isLatestSeason = MikanParser.IsLatestOrFutureSeason(year, season, DateTime.Now);
+        var useDiskCache = !isLatestSeason;
+
+        if (!forceRefresh)
         {
-            _hasLoadedRecommendOnce = true;
-            _currentSeasonAllCards = cachedCards;
-            SyncFavoriteFlags(cachedCards);
-            ApplyRecommendFilter();
-            var missingCovers = cachedCards.Where(c => c.CoverImage == null && !string.IsNullOrWhiteSpace(c.CoverUrl)).ToList();
-            if (missingCovers.Count > 0)
+            if (!_seasonCache.TryGetValue(cacheKey, out var cachedCards) && useDiskCache)
             {
-                _ = LoadBangumiCoversAsync(missingCovers, ct);
+                var baseUrlSnapshot = _config.BaseUrl;
+                var loadedFromDisk = await Task.Run(() =>
+                    _mikanService.DiskCache.TryLoadSeason(year, season, baseUrlSnapshot, out var diskList)
+                        ? diskList
+                        : null);
+                if (ct.IsCancellationRequested) return;
+                if (loadedFromDisk != null && loadedFromDisk.Count > 0)
+                {
+                    cachedCards = loadedFromDisk;
+                    _seasonCache[cacheKey] = cachedCards;
+                }
             }
-            return;
+
+            if (cachedCards != null && cachedCards.Count > 0)
+            {
+                _hasLoadedRecommendOnce = true;
+                _currentSeasonAllCards = cachedCards;
+                SyncFavoriteFlags(cachedCards);
+                ApplyRecommendFilter();
+                if (string.Equals(_currentView, "settings", StringComparison.Ordinal))
+                {
+                    RefreshSettingsDashboard();
+                }
+                var missingCovers = cachedCards.Where(c => c.CoverImage == null && !string.IsNullOrWhiteSpace(c.CoverUrl)).ToList();
+                if (missingCovers.Count > 0)
+                {
+                    _ = LoadBangumiCoversAsync(missingCovers, ct, forceRefresh: false, useDiskCache: useDiskCache);
+                }
+                return;
+            }
         }
 
         RecommendRefreshBtn.IsEnabled = false;
@@ -2242,6 +2309,11 @@ public partial class MainWindow : Window
             _hasLoadedRecommendOnce = true;
             SyncFavoriteFlags(res.Bangumis);
             _seasonCache[cacheKey] = res.Bangumis;
+            if (useDiskCache)
+            {
+                var snapshot = res.Bangumis.ToList();
+                _ = Task.Run(() => _mikanService.DiskCache.SaveSeason(year, season, snapshot));
+            }
             _currentSeasonAllCards = res.Bangumis;
 
             if (res.Warnings.Count > 0)
@@ -2250,8 +2322,11 @@ public partial class MainWindow : Window
             }
 
             ApplyRecommendFilter();
-            RefreshSettingsDashboard();
-            _ = LoadBangumiCoversAsync(res.Bangumis.ToList(), ct);
+            if (string.Equals(_currentView, "settings", StringComparison.Ordinal))
+            {
+                RefreshSettingsDashboard();
+            }
+            _ = LoadBangumiCoversAsync(res.Bangumis.ToList(), ct, forceRefresh: forceRefresh, useDiskCache: useDiskCache);
         }
         catch (OperationCanceledException)
         {

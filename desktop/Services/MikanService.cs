@@ -44,13 +44,26 @@ public sealed record ConnectionTestResult(
 public sealed class MikanService : IDisposable
 {
     private readonly ConcurrentDictionary<string, BitmapImage> _coverCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly PosterCacheService _diskCache;
     private AppConfig _config;
     private HttpClient _httpClient;
 
-    public MikanService(AppConfig config)
+    public MikanService(AppConfig config, PosterCacheService? diskCache = null)
     {
         _config = config.Clone();
+        _diskCache = diskCache ?? new PosterCacheService();
         _httpClient = CreateHttpClient(_config);
+    }
+
+    public PosterCacheService DiskCache => _diskCache;
+
+    public void ClearCoverMemoryCache() => _coverCache.Clear();
+
+    public BitmapImage? TryGetCachedCoverInMemory(string? coverUrl)
+    {
+        var key = PosterCacheService.BuildCoverCacheKey(coverUrl);
+        if (string.IsNullOrEmpty(key)) return null;
+        return _coverCache.TryGetValue(key, out var bmp) ? bmp : null;
     }
 
     public void UpdateConfig(AppConfig config)
@@ -329,10 +342,54 @@ public sealed class MikanService : IDisposable
         }
     }
 
-    public async Task<BitmapImage?> FetchCoverImageAsync(string? coverUrl, CancellationToken ct = default)
+    private static BitmapImage? DecodeFrozenBitmap(byte[] bytes)
     {
-        if (string.IsNullOrWhiteSpace(coverUrl)) return null;
-        if (_coverCache.TryGetValue(coverUrl, out var cached)) return cached;
+        if (bytes == null || bytes.Length < 16) return null;
+        try
+        {
+            using var ms = new MemoryStream(bytes);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = 400;
+            bmp.StreamSource = ms;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<BitmapImage?> FetchCoverImageAsync(string? coverUrl, CancellationToken ct = default, bool forceRefresh = false, bool useDiskCache = true)
+    {
+        var cacheKey = PosterCacheService.BuildCoverCacheKey(coverUrl);
+        if (string.IsNullOrEmpty(cacheKey)) return null;
+
+        if (!forceRefresh)
+        {
+            if (_coverCache.TryGetValue(cacheKey, out var cached)) return cached;
+
+            if (useDiskCache)
+            {
+                var diskBmp = await Task.Run(() =>
+                {
+                    if (_diskCache.TryReadCoverBytes(coverUrl, out var diskBytes))
+                    {
+                        return DecodeFrozenBitmap(diskBytes);
+                    }
+                    return null;
+                }, ct).ConfigureAwait(false);
+
+                if (diskBmp != null)
+                {
+                    _coverCache[cacheKey] = diskBmp;
+                    return diskBmp;
+                }
+            }
+        }
 
         try
         {
@@ -346,18 +403,14 @@ public sealed class MikanService : IDisposable
             if (!res.IsSuccessStatusCode) return null;
 
             var bytes = await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-            if (bytes.Length < 16) return null;
+            var bmp = DecodeFrozenBitmap(bytes);
+            if (bmp == null) return null;
 
-            using var ms = new MemoryStream(bytes);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.DecodePixelWidth = 400;
-            bmp.StreamSource = ms;
-            bmp.EndInit();
-            bmp.Freeze();
-
-            _coverCache.TryAdd(coverUrl, bmp);
+            if (useDiskCache)
+            {
+                _diskCache.SaveCoverBytes(coverUrl, bytes);
+            }
+            _coverCache[cacheKey] = bmp;
             return bmp;
         }
         catch

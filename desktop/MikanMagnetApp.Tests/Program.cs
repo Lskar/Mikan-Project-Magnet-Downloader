@@ -895,4 +895,79 @@ void AssertThrows<TEx>(Action action, string label) where TEx : Exception
     Console.WriteLine("[PASS] PikPak window candidate scoring & safe startup dismiss labels");
 }
 
+// 8. Season classification & persistent disk poster cache tests
+{
+    var refDate = new DateTime(2026, 12, 11);
+    AssertTrue(MikanParser.IsLatestOrFutureSeason(2026, "秋", refDate), "2026 秋 is latest on 2026-12-11");
+    AssertTrue(MikanParser.IsLatestOrFutureSeason(2027, "冬", refDate), "2027 冬 is future on 2026-12-11");
+    AssertTrue(!MikanParser.IsLatestOrFutureSeason(2026, "夏", refDate), "2026 夏 is NOT latest on 2026-12-11");
+    AssertTrue(MikanParser.IsHistoricalSeason(2026, "夏", refDate), "2026 夏 is historical on 2026-12-11");
+    AssertTrue(MikanParser.IsHistoricalSeason(2026, "春", refDate), "2026 春 is historical on 2026-12-11");
+    AssertTrue(MikanParser.IsHistoricalSeason(2026, "冬", refDate), "2026 冬 is historical on 2026-12-11");
+    AssertTrue(MikanParser.IsHistoricalSeason(2025, "秋", refDate), "2025 秋 is historical on 2026-12-11");
+
+    var midYear = new DateTime(2026, 4, 15);
+    AssertTrue(MikanParser.IsLatestOrFutureSeason(2026, "春", midYear), "2026 春 is latest on 2026-04-15");
+    AssertTrue(MikanParser.IsLatestOrFutureSeason(2026, "夏", midYear), "2026 夏 is future on 2026-04-15");
+    AssertTrue(MikanParser.IsHistoricalSeason(2026, "冬", midYear), "2026 冬 is historical on 2026-04-15");
+
+    var k1 = PosterCacheService.BuildCoverCacheKey("https://mikanani.me/images/Bangumi/202607/show.jpg?width=400");
+    var k2 = PosterCacheService.BuildCoverCacheKey("https://mikanime.tv/images/Bangumi/202607/show.jpg?width=400");
+    AssertTrue(!string.IsNullOrEmpty(k1), "Cover cache key non-empty");
+    AssertEq(k1, k2, "Mirror-agnostic cover cache key across mikanani.me & mikanime.tv");
+
+    var tempCacheDir = Path.Combine(Path.GetTempPath(), $"mikan-cache-test-{Guid.NewGuid():N}");
+    try
+    {
+        var cacheSvc = new PosterCacheService(tempCacheDir);
+        var inputCards = new List<BangumiCard>
+        {
+            new()
+            {
+                Id = "4101",
+                Title = "测试历史番剧A",
+                CoverPath = "/images/Bangumi/202607/show.jpg?width=400",
+                CoverUrl = "https://mikanani.me/images/Bangumi/202607/show.jpg?width=400",
+                PageUrl = "https://mikanani.me/Home/Bangumi/4101",
+                UpdateText = "2026/09/20 更新",
+                SeasonLabel = "2026 夏"
+            }
+        };
+        cacheSvc.SaveSeason(2026, "夏", inputCards);
+        AssertTrue(cacheSvc.TryLoadSeason(2026, "夏", "https://mikanime.tv", out var loadedCards), "TryLoadSeason succeeds");
+        AssertEq(loadedCards.Count, 1, "Loaded card count");
+        AssertEq(loadedCards[0].Id, "4101", "Loaded card Id");
+        AssertEq(loadedCards[0].Title, "测试历史番剧A", "Loaded card Title");
+        AssertEq(loadedCards[0].UpdateText, "2026/09/20 更新", "Loaded card UpdateText");
+        AssertEq(loadedCards[0].SeasonLabel, "2026 夏", "Loaded card SeasonLabel");
+        AssertEq(loadedCards[0].CoverUrl, "https://mikanime.tv/images/Bangumi/202607/show.jpg?width=400", "Re-hydrated mirror CoverUrl");
+        AssertEq(loadedCards[0].PageUrl, "https://mikanime.tv/Home/Bangumi/4101", "Re-hydrated mirror PageUrl");
+
+        cacheSvc.SaveCoverBytes("https://mikanani.me/images/Bangumi/202607/show.jpg?width=400", new byte[] { 1, 2, 3 });
+        AssertTrue(!cacheSvc.TryReadCoverBytes("https://mikanani.me/images/Bangumi/202607/show.jpg?width=400", out _), "Reject < 16 bytes cover");
+
+        var sampleBytes = Enumerable.Range(0, 64).Select(i => (byte)i).ToArray();
+        cacheSvc.SaveCoverBytes("https://mikanani.me/images/Bangumi/202607/show.jpg?width=400", sampleBytes);
+        AssertTrue(cacheSvc.TryReadCoverBytes("https://mikanime.tv/images/Bangumi/202607/show.jpg?width=400", out var readBytes), "Read cached cover via alternate mirror URL");
+        AssertTrue(readBytes.SequenceEqual(sampleBytes), "Cached cover bytes roundtrip identically");
+
+        var stats = cacheSvc.GetStats();
+        AssertEq(stats.SeasonCount, 1, "CacheStats SeasonCount");
+        AssertEq(stats.CoverCount, 1, "CacheStats CoverCount");
+        AssertTrue(stats.TotalBytes > 64, "CacheStats TotalBytes includes season + cover");
+
+        cacheSvc.ClearAll();
+        var cleared = cacheSvc.GetStats();
+        AssertEq(cleared.SeasonCount, 0, "Cleared SeasonCount");
+        AssertEq(cleared.CoverCount, 0, "Cleared CoverCount");
+        AssertEq(cleared.TotalBytes, 0L, "Cleared TotalBytes");
+        AssertTrue(!cacheSvc.TryLoadSeason(2026, "夏", "https://mikanani.me", out _), "Season no longer exists after ClearAll");
+    }
+    finally
+    {
+        try { if (Directory.Exists(tempCacheDir)) Directory.Delete(tempCacheDir, recursive: true); } catch { /* ignore */ }
+    }
+    Console.WriteLine("[PASS] Season classification & persistent PosterCacheService");
+}
+
 Console.WriteLine("ALL C# TESTS PASSED!");

@@ -1372,8 +1372,8 @@
                         </Grid>
                         <StackPanel Grid.Row="1" VerticalAlignment="Bottom" Margin="0,16,0,0">
                           <TextBlock Text="缓存管理" FontSize="16" FontWeight="Bold" Foreground="{DynamicResource TextBrush}"/>
-                          <TextBlock x:Name="SettingsCacheSummaryText" Text="已缓存 0 个季度 · 点击清理" FontSize="12"
-                                     Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,0"/>
+                          <TextBlock x:Name="SettingsCacheSummaryText" Text="暂无本地缓存 · 点击清理" FontSize="12"
+                                     Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,0" TextWrapping="Wrap"/>
                         </StackPanel>
                       </Grid>
                     </Border>
@@ -1493,7 +1493,7 @@
                 <Border Background="{DynamicResource StatsCardBgBrush}" CornerRadius="20" Padding="18,9" HorizontalAlignment="Center" Margin="0,26,0,0">
                   <StackPanel Orientation="Horizontal">
                     <Path Data="{StaticResource IconInfo}" Fill="{DynamicResource TextMutedBrush}" Stretch="Uniform" Width="14" Height="14" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                    <TextBlock Text="关于 蜜柑磁链助手 v2.1.1" FontSize="12.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"/>
+                    <TextBlock Text="关于 蜜柑磁链助手 v2.2.0" FontSize="12.5" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Border>
               </StackPanel>

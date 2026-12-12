@@ -16,6 +16,8 @@ desktop/Assets/app-rounded.ico
 
 # Local runtime user config & logs (contains local paths/favorites)
 config.json
+config.pre-restore.bak.json
+cache/
 *.log
 
 # IDE / Editor files
